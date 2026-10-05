@@ -1,0 +1,6516 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""115 扫码获取 Cookie 本地服务（iOS / a-Shell / Pyto 通用）
+
+用途：115 的接口不允许浏览器跨域直连，这个脚本在你本机起一个小服务，
+既提供网页（index.html），又把页面的请求转发给 115，绕开跨域限制。
+所有数据只在你手机 和 115 官方服务器之间传输，不经过任何第三方。
+
+用法：
+  1. 把本文件和 index.html 放在同一个文件夹
+     （例如 iPhone 的 /Documents/html文件/ 里）
+  2. 在 a-Shell 或 Pyto 中运行：python3 proxy115.py
+     想换端口就在后面加端口号：python3 proxy115.py 9000
+  3. 浏览器打开 http://localhost:端口（默认 8090）
+"""
+
+import base64
+import difflib
+import http.client
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import secrets
+import socket
+import sqlite3
+import sys
+import threading
+import time
+import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.request import HTTPSHandler, Request, build_opener, urlopen
+from urllib.error import HTTPError, URLError
+
+def _parse_cli(argv):
+    """兼容旧用法 `proxy115.py 9000`，并新增 --lan / --port / --no-browser。"""
+    opts = {"port": 8090, "lan": False, "browser": False, "password": None}
+    if getattr(sys, "frozen", False):  # Windows exe 默认：局域网模式 + 自动打开浏览器
+        opts["lan"] = True
+        opts["browser"] = True
+    items = list(argv[1:])
+    while items:
+        a = items.pop(0)
+        if a == "--lan":
+            opts["lan"] = True
+        elif a == "--local":
+            opts["lan"] = False
+        elif a == "--no-browser":
+            opts["browser"] = False
+        elif a == "--open":
+            opts["browser"] = True
+        elif a == "--port" and items:
+            opts["port"] = int(items.pop(0))
+        elif a == "--password" and items:
+            opts["password"] = items.pop(0)
+        elif a.isdigit():
+            opts["port"] = int(a)
+    if os.environ.get("P115_LAN") == "1":
+        opts["lan"] = True
+    return opts
+
+
+CLI = _parse_cli(sys.argv)
+PORT = CLI["port"]
+LAN_MODE = bool(CLI["lan"])
+PROXY_VERSION = 103
+SERVER_STARTED_AT = time.time()
+SERVER_STOPPING = threading.Event()
+# Pyto 会包装 threading.Thread 并向 iOS 运行器注册。ThreadingHTTPServer 每个请求
+# 新建一条线程，长时间轮询后会在 Pyto 的 registerThread 中崩溃；该环境改为串行处理。
+IS_PYTO_RUNTIME = (sys.platform == "ios" or
+                   any(name == "Python" or name.startswith("rubicon") for name in sys.modules))
+# 端口被占用时的自动候补范围：从指定端口起向后最多尝试 20 个
+PORT_FALLBACK_RANGE = 20
+if getattr(sys, "frozen", False):
+    # PyInstaller exe：界面文件在临时解包目录（RES_DIR），数据库/配置放在 exe 旁边（BASE_DIR）
+    BASE_DIR = os.path.dirname(os.path.realpath(sys.executable))
+    RES_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
+    try:
+        _probe = os.path.join(BASE_DIR, ".write_test")
+        with open(_probe, "w") as _f:
+            _f.write("1")
+        os.remove(_probe)
+    except OSError:
+        BASE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "115CK")
+        os.makedirs(BASE_DIR, exist_ok=True)
+else:
+    BASE_DIR = os.path.dirname(os.path.realpath(__file__))
+    RES_DIR = BASE_DIR
+# 只有这些文件允许通过 HTTP 静态下载；数据库、配置（含 CK）绝不能被下载
+STATIC_WHITELIST = {"index.html", "sw.js", "manifest.webmanifest", "icon-192.png",
+                    "icon-512.png", "apple-touch-icon.png"}
+
+UA = {"User-Agent": "Mozilla/5.0 (115 Desktop)"}
+# 网页端接口（user/info、my.115.com）用真实浏览器 UA，避免截断式 UA 成为风控特征
+WEB_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/126.0.0.0 Safari/537.36"}
+
+# ---- 来源校验：只允许本机页面（本服务自己提供的页面）调用 /api115/* ----
+# 防止你浏览器里同时打开的其它网页，趁代理在跑偷偷 fetch 这些接口。
+def _build_allowed_origins(port):
+    return {f"http://localhost:{port}", f"http://127.0.0.1:{port}"}
+
+
+ALLOWED_ORIGINS = _build_allowed_origins(PORT)
+
+# 本地会话令牌：服务启动时随机生成，不写死、不落盘。
+# 前端通过 GET /api115/session（需合法 Origin/Referer）获取，
+# 之后所有 /api115/* API 请求必须携带 Authorization: Bearer <token>。
+SESSION_TOKEN = secrets.token_hex(32)
+
+# POST 请求体上限（CK 级别数据远远用不到 64KB）
+MAX_POST_BODY = 2 * 1024 * 1024
+
+# 文件列表上游地址（默认官方；可用环境变量覆盖，便于本地 mock 端到端测试）
+FILES_API_URL = os.environ.get("P115_FILES_API_URL", "https://webapi.115.com/files")
+TMDB_API_URL = os.environ.get("TMDB_API_URL", "https://api.themoviedb.org/3")
+DEFAULT_TMDB_TOKEN = "435b658075647e60f05a7b4a1ed8a39d"
+DEFAULT_WXPUSHER_SPT = "SPT_WpVE8bOH8u6877aPEV7FrNdwXe49"
+
+VIDEO_EXTS = {
+    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".flv",
+    ".ts", ".m2ts", ".mpg", ".mpeg", ".webm", ".rmvb", ".rm", ".vob",
+    ".strm", ".iso",
+}
+
+DEFAULT_MOVIE_TEMPLATE = "{title} ({year}) [tmdbid-{tmdb_id}]"
+DEFAULT_TV_TEMPLATE = "{title} ({year}) - S{season:02}E{episode:02} - {episode_title} [tmdbid-{tmdb_id}]"
+DEFAULT_MEDIA_FOLDER_TEMPLATE = "{title} ({year}) [tmdbid-{tmdb_id}]"
+DEFAULT_SEASON_FOLDER_TEMPLATE = "Season {season:02}"
+
+AUTO_LOCK = threading.Lock()
+AUTO_JOB = {"enabled": False, "running": False, "config": None, "next_run": None,
+            "last_run": None, "last_result": None, "stop": None,
+            "watch_pending_trigger": False, "cancel_requested": False}
+WATCH_RESUME_DELAY_SECONDS = 10
+WATCH_PAUSE_UNTIL = 0.0
+
+# 目录体积监听自己的开关与配置，跟"定时自动整理"（AUTO_JOB）彻底解耦：
+# 不依赖 AUTO_JOB["enabled"]，可以单独开启/关闭/运行，互不影响。
+# 触发时仍然复用同一个 AUTO_LOCK/AUTO_JOB["running"]，避免和定时任务、
+# 手动立即扫描同时跑起来。
+WATCH_JOB = {"enabled": False, "config": None}
+
+# 通知中心：凭据仅保存在后端，任务通知先写入 SQLite，再异步发送/重试。
+NOTIFY_CONFIG_FILE = os.path.join(BASE_DIR, "notify_config.json")
+MEDIA_HOOK_CONFIG_FILE = os.path.join(BASE_DIR, "media_hook_config.json")
+NOTIFY_DB_FILE = os.path.join(BASE_DIR, "notify_center.db")
+AUTO_CONFIG_FILE = os.path.join(BASE_DIR, "auto_job_config.json")
+WATCH_CONFIG_FILE = os.path.join(BASE_DIR, "watch_job_config.json")
+ORGANIZER_DB_FILE = os.path.join(BASE_DIR, "organizer_engine.db")
+ORGANIZER_LOCK = threading.RLock()
+DIR_CACHE_LOCAL = threading.local()
+NOTIFY_LOCK = threading.RLock()
+NOTIFY_WAKE = threading.Event()
+NOTIFY_STOP = threading.Event()
+NOTIFY_RETRY_DELAYS = (60, 300, 900, 1800)
+DIR_WATCH_STOP = threading.Event()  # 目录体积监听线程的停止信号
+DIAGNOSTIC_LOCK = threading.RLock()
+DIAGNOSTIC_EVENTS = deque(maxlen=500)
+SCAN_JOB_LOCK = threading.RLock()
+SCAN_JOBS = {}
+SCAN_JOB_CONTEXT = threading.local()
+# TMDB 识别后台任务：Pyto 下 HTTP 服务是串行的，长时间的同步识别会阻塞所有请求，
+# 因此识别放到后台线程执行，前端通过 status 轮询进度。
+PREVIEW_JOB_LOCK = threading.RLock()
+# 手动改名/整理与定时整理互斥，避免两边同时移动同一批文件。
+ORGANIZE_EXEC_LOCK = threading.Lock()
+ORGANIZE_EXEC_PATHS = ("/api115/tmdb/rename", "/api115/tmdb/organize", "/api115/tmdb/undo",
+                       "/api115/failures/retry", "/api115/failures/retry-group")
+PREVIEW_JOBS = {}
+PREVIEW_JOB_CONTEXT = threading.local()
+# 诊断事件同时写入本地 JSONL 文件，后端崩溃或被 iOS 结束后重启仍可导出。
+DIAGNOSTIC_LOG_FILE = os.path.join(BASE_DIR, "diagnostic_events.jsonl")
+DIAGNOSTIC_LOG_MAX_BYTES = 512 * 1024
+
+
+def _pause_dir_watcher_after_task(seconds=WATCH_RESUME_DELAY_SECONDS):
+    """整理结束后给115短暂喘息，避免监听请求立刻和收尾请求争抢连接。"""
+    global WATCH_PAUSE_UNTIL
+    WATCH_PAUSE_UNTIL = max(WATCH_PAUSE_UNTIL, time.time() + max(0, float(seconds)))
+
+
+def _load_persisted_diagnostics():
+    try:
+        with open(DIAGNOSTIC_LOG_FILE, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()[-DIAGNOSTIC_EVENTS.maxlen:]
+    except OSError:
+        return
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            DIAGNOSTIC_EVENTS.append(event)
+
+
+def _persist_diagnostic(event):
+    """追加写入诊断事件；文件过大时只保留内存中的最近事件。调用方需持有 DIAGNOSTIC_LOCK。"""
+    try:
+        if (os.path.exists(DIAGNOSTIC_LOG_FILE) and
+                os.path.getsize(DIAGNOSTIC_LOG_FILE) > DIAGNOSTIC_LOG_MAX_BYTES):
+            tmp = DIAGNOSTIC_LOG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                for item in DIAGNOSTIC_EVENTS:
+                    fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+            os.replace(tmp, DIAGNOSTIC_LOG_FILE)
+        else:
+            with open(DIAGNOSTIC_LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _preview_job_update(**fields):
+    """在识别线程内更新当前任务进度；非后台任务调用时直接忽略。"""
+    job_id = getattr(PREVIEW_JOB_CONTEXT, "job_id", "")
+    if not job_id:
+        return
+    with PREVIEW_JOB_LOCK:
+        job = PREVIEW_JOBS.get(job_id)
+        if not job:
+            return
+        if job.get("cancelled"):
+            raise ValueError("__cancel__")
+        job.update(fields)
+        job["updated_at"] = time.time()
+
+
+def _scan_job_network_update(detail=None, event=None, level="warning"):
+    """把目录请求等待、重试和错误同步给前端扫描进度。"""
+    job_id = getattr(SCAN_JOB_CONTEXT, "job_id", "")
+    if not job_id:
+        return
+    with SCAN_JOB_LOCK:
+        job = SCAN_JOBS.get(job_id)
+        if not job:
+            return
+        if detail:
+            job["scan_detail"] = str(detail)[:300]
+        if event:
+            job["scan_event_seq"] = int(job.get("scan_event_seq") or 0) + 1
+            job["scan_last_event"] = str(event)[:400]
+            job["scan_event_level"] = str(level or "warning")[:16]
+        job["updated_at"] = time.time()
+
+
+def _scrub_diagnostic_text(value, limit=2000):
+    """清理诊断文字中的 CK、令牌与常见密钥，故障包绝不导出凭据。"""
+    text = str("" if value is None else value)[:max(0, min(int(limit or 2000), 200000))]  # 0 / 0.0 不再被吞成空串
+    text = re.sub(r"(?i)(cookie|authorization|app[_-]?token|tmdb[_-]?token|spt|webhook)\s*[:=]\s*[^\s,;]+",
+                  r"\1=[已隐藏]", text)
+    text = re.sub(r"(?i)(UID|CID|SEID|KID|PHPSESSID)=[^;\s]+", r"\1=[已隐藏]", text)
+    return text
+
+
+def _record_diagnostic(level, area, message, context=None):
+    event = {"time": time.time(), "level": str(level or "info")[:16],
+             "area": str(area or "system")[:80],
+             "message": _scrub_diagnostic_text(message)}
+    if isinstance(context, dict):
+        event["context"] = {str(k)[:80]: _scrub_diagnostic_text(v)
+                            for k, v in list(context.items())[:20]
+                            if str(k).lower() not in ("cookie", "tmdb_token", "token", "authorization",
+                                                      "app_token", "spt", "webhook")}
+    with DIAGNOSTIC_LOCK:
+        DIAGNOSTIC_EVENTS.append(event)
+        _persist_diagnostic(event)
+    return event
+
+
+def _organizer_db():
+    """持久化增量索引、TMDB/目录缓存和任务断点。"""
+    db = sqlite3.connect(ORGANIZER_DB_FILE, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS file_index(
+        fid TEXT PRIMARY KEY, signature TEXT NOT NULL, status TEXT NOT NULL,
+        source_cid TEXT DEFAULT '', updated_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS tmdb_cache(
+        cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, expires_at REAL NOT NULL,
+        updated_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS folder_cache(
+        cache_key TEXT PRIMARY KEY, cid TEXT NOT NULL, name TEXT DEFAULT '',
+        updated_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS task_checkpoint(
+        task_key TEXT PRIMARY KEY, phase TEXT NOT NULL, payload TEXT NOT NULL,
+        updated_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS correction_rule(
+        query_key TEXT NOT NULL, media_type TEXT NOT NULL, tmdb_id TEXT NOT NULL,
+        updated_at REAL NOT NULL, season INTEGER,
+        PRIMARY KEY(query_key,media_type))""")
+    correction_columns = {row[1] for row in db.execute(
+        "PRAGMA table_info(correction_rule)").fetchall()}
+    if "season" not in correction_columns:
+        db.execute("ALTER TABLE correction_rule ADD COLUMN season INTEGER")
+    db.execute("""CREATE TABLE IF NOT EXISTS failure_records(
+        id TEXT PRIMARY KEY, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+        source TEXT NOT NULL, operation TEXT NOT NULL, fid TEXT DEFAULT '',
+        original TEXT DEFAULT '', proposed_name TEXT DEFAULT '', error TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending', retry_count INTEGER DEFAULT 0,
+        last_retry_at REAL DEFAULT 0, item_json TEXT NOT NULL, context_json TEXT DEFAULT '{}')""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_failure_records_status ON failure_records(status,updated_at)")
+    db.execute("""CREATE TABLE IF NOT EXISTS target_file_index(
+        target_root TEXT NOT NULL, fid TEXT NOT NULL, parent_cid TEXT NOT NULL,
+        name TEXT NOT NULL, path TEXT NOT NULL, size INTEGER DEFAULT 0,
+        sha1 TEXT DEFAULT '', media_type TEXT DEFAULT '', tmdb_id TEXT DEFAULT '',
+        season INTEGER, episode INTEGER, signature TEXT NOT NULL,
+        indexed_at REAL NOT NULL, PRIMARY KEY(target_root,fid))""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_target_media ON target_file_index(tmdb_id,season,episode)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_target_sha_size ON target_file_index(sha1,size)")
+    db.execute("""CREATE TABLE IF NOT EXISTS target_conflict_run(
+        run_id TEXT PRIMARY KEY, created_at REAL NOT NULL, status TEXT NOT NULL,
+        roots_json TEXT NOT NULL, conflict_count INTEGER NOT NULL DEFAULT 0,
+        error TEXT DEFAULT '')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS target_conflict(
+        run_id TEXT NOT NULL, source_fid TEXT NOT NULL, target_root TEXT NOT NULL,
+        target_fid TEXT NOT NULL, match_type TEXT NOT NULL, details_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY(run_id,source_fid,target_root,target_fid,match_type))""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_target_conflict_source ON target_conflict(source_fid,created_at)")
+    db.execute("""CREATE TABLE IF NOT EXISTS dir_watch_state(
+        cid TEXT PRIMARY KEY, last_size INTEGER NOT NULL DEFAULT 0,
+        pending_size INTEGER, stable_rounds INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL)""")
+    db.commit()
+    return db
+
+
+def _stable_json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _cache_hash(*parts):
+    return hashlib.sha256("\x1f".join(str(x) for x in parts).encode("utf-8")).hexdigest()
+
+
+def _file_signature(item):
+    return _cache_hash(item.get("fid"), item.get("name") or item.get("n"),
+                       item.get("size") or item.get("s") or 0,
+                       item.get("time") or item.get("te") or item.get("t") or "",
+                       item.get("sha") or item.get("sha1") or "")
+
+
+def _file_index_is_done(item):
+    fid = str(item.get("fid") or "")
+    if not fid:
+        return False
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        row = db.execute("SELECT signature,status FROM file_index WHERE fid=?", (fid,)).fetchone()
+    return bool(row and row["status"] == "done" and row["signature"] == _file_signature(item))
+
+
+def _file_index_mark(items, status="done"):
+    now = time.time()
+    rows = [(str(x.get("fid") or ""), _file_signature(x), status,
+             str(x.get("source_cid") or ""), now) for x in (items or []) if x.get("fid")]
+    if not rows:
+        return
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        db.executemany("INSERT OR REPLACE INTO file_index(fid,signature,status,source_cid,updated_at) VALUES (?,?,?,?,?)", rows)
+        db.commit()
+
+
+def _target_roots_from_params(params):
+    """收集电影、剧集、动漫和自定义分类目录，按 cid 去重。"""
+    params = params if isinstance(params, dict) else {}
+    roots = []
+    for key, kind, path_key in (
+            ("movie_cid", "movie", "movie_path"),
+            ("tv_cid", "tv", "tv_path"),
+            ("anime_cid", "anime", "anime_path")):
+        cid = str(params.get(key) or "").strip()
+        if re.fullmatch(r"\d{1,20}", cid):
+            roots.append({"cid": cid, "path": str(params.get(path_key) or ("cid:" + cid))[:1000],
+                          "media_type": kind})
+    for rule in params.get("rules") or []:
+        directory = (rule or {}).get("dir") if isinstance(rule, dict) else None
+        if not isinstance(directory, dict):
+            directory = (rule or {}).get("rule_dir") if isinstance(rule, dict) else None
+        if not isinstance(directory, dict):
+            continue
+        cid = str(directory.get("cid") or "").strip()
+        if re.fullmatch(r"\d{1,20}", cid):
+            roots.append({"cid": cid, "path": str(directory.get("path") or directory.get("name") or
+                                                   ("cid:" + cid))[:1000],
+                          "media_type": "rule"})
+    for item in params.get("items") or []:
+        directory = item.get("rule_dir") if isinstance(item, dict) else None
+        if isinstance(directory, dict):
+            cid = str(directory.get("cid") or "").strip()
+            if re.fullmatch(r"\d{1,20}", cid):
+                roots.append({"cid": cid, "path": str(directory.get("path") or directory.get("name") or
+                                                       ("cid:" + cid))[:1000],
+                              "media_type": "rule"})
+    supplied = params.get("target_roots")
+    if isinstance(supplied, list):
+        for root in supplied:
+            if not isinstance(root, dict):
+                continue
+            cid = str(root.get("cid") or "").strip()
+            if re.fullmatch(r"\d{1,20}", cid):
+                roots.append({"cid": cid, "path": str(root.get("path") or ("cid:" + cid))[:1000],
+                              "media_type": str(root.get("media_type") or "rule")[:20]})
+    unique = {}
+    for root in roots:
+        unique.setdefault(root["cid"], root)
+    return list(unique.values())
+
+
+def _list_115_dir_verified(cookie, cid, use_cache=True):
+    """分页读取目标目录，并拒绝115把失效 cid 静默回退到其它目录的情况。
+
+    同一次请求内（冲突检查 → 整理执行）复用结果，减少重复列举带来的等待。
+    """
+    cache = getattr(DIR_CACHE_LOCAL, "verified", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        DIR_CACHE_LOCAL.verified = cache
+    if use_cache and str(cid) in cache:
+        return cache[str(cid)]
+    offset, items = 0, []
+    while True:
+        qs = urlencode({"aid": 1, "cid": str(cid), "limit": 1150, "offset": offset,
+                        "show_dir": 1, "count_folders": 1, "cur": 1, "format": "json"})
+        data = _115_json(FILES_API_URL + "?" + qs, cookie, stage="校验目标目录 %s" % cid)
+        if isinstance(data.get("path"), list):
+            if data["path"]:
+                last = data["path"][-1] or {}
+                if last.get("cid") is not None and str(last.get("cid")) != str(cid):
+                    raise ValueError("目标目录 cid=%s 校验失败，115 返回了其它目录" % cid)
+            elif str(cid) != "0":
+                raise ValueError("目标目录 cid=%s 不存在或无法确认" % cid)
+        elif data.get("cid") is not None and str(data.get("cid")) != str(cid):
+            raise ValueError("目标目录 cid=%s 校验失败，115 返回了其它目录" % cid)
+        page = data.get("data") if isinstance(data.get("data"), list) else []
+        items.extend(page)
+        count = int(data.get("count") or len(items))
+        if not page or len(items) >= count or len(page) < 1150:
+            cache[str(cid)] = items
+            return items
+        offset += len(page)
+
+
+def _episode_from_target(name, path=""):
+    text = str(name or "") + " " + str(path or "")
+    match = re.search(r"(?i)(?:^|[^a-z0-9])s(\d{1,2})[ ._-]*e(\d{1,4})(?:[^0-9]|$)", text)
+    if not match:
+        match = re.search(r"(?i)(?:^|[^0-9])(\d{1,2})x(\d{1,4})(?:[^0-9]|$)", text)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    match = re.search(r"(?i)(?:^|[^a-z0-9])e(\d{1,4})(?:[^0-9]|$)", text)
+    if match:
+        season_match = re.search(r"(?i)(?:^|[^a-z0-9])s(\d{1,2})(?:[^0-9]|$)", str(path or ""))
+        if season_match:
+            return int(season_match.group(1)), int(match.group(1))
+    return None, None
+
+
+def _target_wanted_from_items(items):
+    """从本次识别结果提取需要核对的 TMDB ID 与片名，用于只读取相关的目标子目录。"""
+    ids, titles = set(), set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("tmdb_id"):
+            ids.add(str(item.get("tmdb_id")))
+        for key in ("matched_title", "title"):
+            title = str(item.get(key) or "").strip().casefold()
+            if len(title) >= 2:
+                titles.add(title)
+    return ids, titles
+
+
+def _target_dir_relevant(name, depth, wanted_ids, wanted_titles):
+    """决定定向检查时是否进入某个子目录。
+    - 名称带 tmdbid 的媒体目录：仅当 ID 属于本次识别结果时进入；
+    - 名称含本次片名的目录：进入；
+    - 不带 tmdbid 的浅层目录（如“华语电影”“欧美剧”分类层）：最多进入两层。"""
+    folded = str(name or "").casefold()
+    tagged = _dir_tmdb_id(name)
+    if tagged:
+        return tagged in wanted_ids
+    if any(title in folded for title in wanted_titles):
+        return True
+    return depth <= 2
+
+
+def _dir_tmdb_id(name):
+    # 目录名不能用 splitext（“Mr. Robot”会被当成扩展名），直接匹配标记。
+    match = re.search(r"\[\s*tmdbid-(\d+)\s*\]", str(name or ""), re.I)
+    return match.group(1) if match else ""
+
+
+def _refresh_target_file_index(cookie, roots, items=None, full=False):
+    """刷新目标目录快照；失败时保留旧索引且禁止执行。
+    默认只读取与本次识别结果相关的子目录（按 tmdbid/片名定位），其余部分沿用上次索引；
+    full=True 时完整遍历全部目标目录（目标库大时会非常慢）。"""
+    wanted_ids, wanted_titles = _target_wanted_from_items(items)
+    indexed, root_cids, scanned_dirs = [], [], 0
+    visited_all = set()
+    source_roots = []
+    for root in roots:
+        cid = str(root.get("cid") or "")
+        if cid and cid not in root_cids:
+            root_cids.append(cid)
+            source_roots.append(root)
+    if not source_roots:
+        raise ValueError("没有配置可检查的目标目录")
+    now = time.time()
+    for root in source_roots:
+        root_cid, root_path = str(root["cid"]), str(root.get("path") or ("cid:" + root["cid"]))
+        queue, visited = deque([(root_cid, root_path, 0, False)]), set()
+        while queue:
+            cid, path, depth, inside_match = queue.popleft()
+            if cid in visited:
+                continue
+            visited.add(cid)
+            visited_all.add(cid)
+            scanned_dirs += 1
+            if scanned_dirs > 20000:
+                raise ValueError("目标目录超过 20000 个子目录，已停止检查以保护后端")
+            _preview_job_update(stage="preflight",
+                                current="已检查 %d 个目标目录：%s" % (scanned_dirs, path[-120:]))
+            for entry in _list_115_dir_verified(cookie, cid):
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("fid") is not None and entry.get("n"):
+                    fid = str(entry.get("fid"))
+                    name = str(entry.get("n") or "")
+                    size = int(entry.get("s") or entry.get("size") or 0)
+                    sha1 = str(entry.get("sha") or entry.get("sha1") or "").upper()
+                    if not re.fullmatch(r"[0-9A-F]{40}", sha1):
+                        sha1 = ""
+                    tmdb_id = _extract_tmdb_id(name) or _extract_tmdb_id(path) or ""
+                    season, episode = _episode_from_target(name, path)
+                    signature = _cache_hash(root_cid, fid, name, path, size, sha1,
+                                            tmdb_id, season, episode)
+                    indexed.append((root_cid, fid, cid, name, path, size, sha1,
+                                    str(root.get("media_type") or ""), str(tmdb_id or ""),
+                                    season, episode, signature, now))
+                elif entry.get("cid") is not None and entry.get("fid") is None:
+                    child = str(entry.get("cid"))
+                    child_name = str(entry.get("n") or ("cid:" + child))
+                    child_path = (path.rstrip("/") + "/" + child_name) if path != "/" else "/" + child_name
+                    matched = inside_match or bool(
+                        _dir_tmdb_id(child_name) and _dir_tmdb_id(child_name) in wanted_ids)
+                    # 已命中媒体目录（含其 Season 子目录）完整读取；其余只按相关性进入。
+                    if full or matched or _target_dir_relevant(child_name, depth + 1,
+                                                               wanted_ids, wanted_titles):
+                        queue.append((child, child_path, depth + 1, matched))
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if full:
+            for cid in root_cids:
+                db.execute("DELETE FROM target_file_index WHERE target_root=?", (cid,))
+        else:
+            # 只替换本次实际读取过的目录内容，未读取的部分保留上次索引。
+            visited_list = list(visited_all)
+            for start in range(0, len(visited_list), 500):
+                chunk = visited_list[start:start + 500]
+                db.execute("DELETE FROM target_file_index WHERE parent_cid IN (%s)" %
+                           ",".join("?" for _ in chunk), chunk)
+        db.executemany("""INSERT OR REPLACE INTO target_file_index
+            (target_root,fid,parent_cid,name,path,size,sha1,media_type,tmdb_id,season,episode,signature,indexed_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", indexed)
+        db.commit()
+    return root_cids, indexed, scanned_dirs
+
+
+def _target_conflict_check(cookie, items, params, source="manual"):
+    """对已识别项目执行目标库预检，冲突结果持久化并返回匹配路径。"""
+    # 已按用户要求停用目标目录重复检查：不再读取目标库，直接视为无冲突。
+    # 如需恢复，删除下面这个 return 即可（原逻辑保留在后面）。
+    return {"target_check_run_id": "", "target_check_error": "",
+            "target_conflicts": [], "target_indexed_files": 0, "target_check_disabled": True}
+    roots = _target_roots_from_params(params)
+    run_id = secrets.token_hex(12)
+    now = time.time()
+    if not roots:
+        error = "未选择目标目录，无法验证资源是否已存在"
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            db.execute("INSERT INTO target_conflict_run(run_id,created_at,status,roots_json,error) VALUES (?,?,?,?,?)",
+                       (run_id, now, "error", "[]", error)); db.commit()
+        return {"target_check_run_id": run_id, "target_check_error": error,
+                "target_conflicts": [], "target_indexed_files": 0}
+    try:
+        root_cids, indexed, dirs_scanned = _refresh_target_file_index(
+            cookie, roots, items, full=bool(params.get("target_full_check")))
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            rows = [dict(row) for row in db.execute(
+                "SELECT * FROM target_file_index WHERE target_root IN (%s)" %
+                ",".join("?" for _ in root_cids), root_cids).fetchall()]
+    except Exception as exc:
+        error = ("目标目录完整性检查失败，未执行整理：" + str(exc))[:300]
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            db.execute("INSERT INTO target_conflict_run(run_id,created_at,status,roots_json,error) VALUES (?,?,?,?,?)",
+                       (run_id, now, "error", _stable_json(roots), error)); db.commit()
+        _record_diagnostic("error", "target_preflight", error, {"run_id": run_id})
+        return {"target_check_run_id": run_id, "target_check_error": error,
+                "target_conflicts": [], "target_indexed_files": 0}
+
+    sha_map, media_map, name_map = {}, {}, {}
+    for row in rows:
+        sha = str(row.get("sha1") or "")
+        if sha and int(row.get("size") or 0) > 0:
+            sha_map.setdefault((sha, int(row["size"])), []).append(row)
+        if row.get("tmdb_id"):
+            media_map.setdefault(str(row["tmdb_id"]), []).append(row)
+        name_map.setdefault(str(row.get("name") or "").casefold(), []).append(row)
+
+    conflicts = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("fid") or "")
+        item_sha = str(item.get("sha") or item.get("sha1") or "").upper()
+        try:
+            item_size = max(0, int(item.get("size") or 0))
+        except (TypeError, ValueError):
+            item_size = 0
+        tmdb_id = str(item.get("tmdb_id") or "")
+        media_type = str(item.get("media_type") or "")
+        season, episode = item.get("season"), item.get("episode")
+        selected = []
+        if re.fullmatch(r"[0-9A-F]{40}", item_sha) and item_size > 0:
+            selected = [x for x in sha_map.get((item_sha, item_size), []) if str(x.get("fid")) != fid]
+            match_type = "sha1_size"
+        if not selected and tmdb_id:
+            candidates = [x for x in media_map.get(tmdb_id, []) if str(x.get("fid")) != fid]
+            if media_type == "movie":
+                selected = [x for x in candidates if x.get("media_type") in ("movie", "rule", "")]
+                match_type = "tmdb_movie"
+            elif season is not None and episode is not None:
+                try:
+                    wanted_season, wanted_episode = int(season), int(episode)
+                except (TypeError, ValueError):
+                    wanted_season, wanted_episode = None, None
+                selected = [x for x in candidates
+                            if (x.get("media_type") in ("tv", "anime", "rule", "") and
+                                x.get("season") is not None and x.get("episode") is not None and
+                                str(x.get("season")).isdigit() and str(x.get("episode")).isdigit() and
+                                int(x["season"]) == wanted_season and int(x["episode"]) == wanted_episode)]
+                match_type = "tmdb_episode"
+        if not selected:
+            wanted = str(item.get("new_name") or item.get("original") or "").casefold()
+            candidates = [x for x in name_map.get(wanted, []) if str(x.get("fid")) != fid]
+            if candidates:
+                selected = candidates[:1]
+                match_type = "filename_possible"
+        for target in selected[:3]:
+            detail = {"source_fid": fid, "source_name": str(item.get("original") or ""),
+                      "source_path": str(item.get("path") or "/"),
+                      "target_fid": str(target.get("fid") or ""),
+                      "target_name": str(target.get("name") or ""),
+                      "target_path": str(target.get("path") or "/"),
+                      "target_root": str(target.get("target_root") or ""),
+                      "match_type": match_type,
+                      "certainty": "possible" if match_type == "filename_possible" else "confirmed",
+                      "tmdb_id": tmdb_id, "season": season, "episode": episode}
+            conflicts.append(detail)
+
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        db.execute("INSERT INTO target_conflict_run(run_id,created_at,status,roots_json,conflict_count,error) VALUES (?,?,?,?,?,?)",
+                   (run_id, now, "conflicts" if conflicts else "clear", _stable_json(roots),
+                    len(conflicts), ""))
+        db.executemany("""INSERT OR REPLACE INTO target_conflict
+            (run_id,source_fid,target_root,target_fid,match_type,details_json,created_at)
+            VALUES (?,?,?,?,?,?,?)""",
+            [(run_id, str(x["source_fid"]), str(x["target_root"]), str(x["target_fid"]),
+              str(x["match_type"]), _stable_json(x), now) for x in conflicts])
+        db.commit()
+    by_fid = {}
+    for conflict in conflicts:
+        by_fid.setdefault(str(conflict["source_fid"]), conflict)
+    for item in items or []:
+        match = by_fid.get(str((item or {}).get("fid") or ""))
+        if match:
+            item["target_conflict"] = match
+    return {"target_check_run_id": run_id, "target_check_error": "",
+            "target_conflicts": conflicts, "target_indexed_files": len(indexed),
+            "target_dirs_scanned": dirs_scanned}
+
+
+def _checkpoint_save(task_key, phase, payload):
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        db.execute("INSERT OR REPLACE INTO task_checkpoint(task_key,phase,payload,updated_at) VALUES (?,?,?,?)",
+                   (task_key, phase, _stable_json(payload), time.time()))
+        db.commit()
+
+
+def _checkpoint_load(task_key, max_age=86400):
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        row = db.execute("SELECT phase,payload,updated_at FROM task_checkpoint WHERE task_key=?", (task_key,)).fetchone()
+    if not row or time.time() - float(row["updated_at"]) > max_age:
+        return None
+    try:
+        return {"phase": row["phase"], "payload": json.loads(row["payload"])}
+    except (TypeError, ValueError):
+        return None
+
+
+def _checkpoint_clear(task_key):
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        db.execute("DELETE FROM task_checkpoint WHERE task_key=?", (task_key,))
+        db.commit()
+
+
+def _correction_get(query, media_type):
+    if "unittest" in sys.modules or TMDB_API_URL.rstrip("/") != "https://api.themoviedb.org/3":
+        return ""
+    key = _norm_title(query)
+    if not key:
+        return ""
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        row = db.execute("SELECT tmdb_id FROM correction_rule WHERE query_key=? AND media_type=?",
+                         (key, media_type)).fetchone()
+    return str(row["tmdb_id"]) if row else ""
+
+
+def _correction_get_any(query):
+    """读取最近一次人工确认的媒体类型和TMDB ID，供自动模式直接复用。"""
+    if "unittest" in sys.modules or TMDB_API_URL.rstrip("/") != "https://api.themoviedb.org/3":
+        return None
+    key = _norm_title(query)
+    if not key:
+        return None
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        row = db.execute(
+            "SELECT media_type,tmdb_id FROM correction_rule WHERE query_key=? "
+            "AND media_type IN ('movie','tv','anime') ORDER BY updated_at DESC LIMIT 1",
+            (key,)).fetchone()
+    return ({"media_type": str(row["media_type"]), "tmdb_id": str(row["tmdb_id"])}
+            if row else None)
+
+
+def _correction_save(query, media_type, tmdb_id):
+    if "unittest" in sys.modules or TMDB_API_URL.rstrip("/") != "https://api.themoviedb.org/3":
+        return
+    key = _norm_title(query)
+    if not key or not re.fullmatch(r"\d{1,10}", str(tmdb_id or "")):
+        return
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        db.execute("INSERT OR REPLACE INTO correction_rule(query_key,media_type,tmdb_id,updated_at) VALUES (?,?,?,?)",
+                   (key, media_type, str(tmdb_id), time.time()))
+        db.commit()
+
+
+def _series_mapping_path(path=""):
+    parts = [part.strip() for part in re.split(r"[/\\]+", str(path or "")) if part.strip()]
+    if parts and re.fullmatch(
+            r"(?i)(?:season|s)\s*0*\d{1,2}|第\s*0*\d{1,2}\s*季", parts[-1]):
+        parts.pop()
+    return "/" + "/".join(part.casefold() for part in parts) if parts else ""
+
+
+def _folder_correction_get(path=""):
+    normalized = _series_mapping_path(path)
+    if not normalized or "unittest" in sys.modules or TMDB_API_URL.rstrip("/") != "https://api.themoviedb.org/3":
+        return None
+    key = "__folder__:" + _cache_hash(normalized)[:40]
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        row = db.execute("SELECT media_type,tmdb_id,season FROM correction_rule WHERE query_key=?",
+                         (key,)).fetchone()
+    return ({"media_type": row["media_type"], "tmdb_id": str(row["tmdb_id"]),
+             "season": row["season"]} if row else None)
+
+
+def _folder_correction_save(path, media_type, tmdb_id, season=None):
+    normalized = _series_mapping_path(path)
+    if (not normalized or media_type not in ("tv", "anime") or
+            not re.fullmatch(r"\d{1,10}", str(tmdb_id or "")) or
+            "unittest" in sys.modules or TMDB_API_URL.rstrip("/") != "https://api.themoviedb.org/3"):
+        return
+    key = "__folder__:" + _cache_hash(normalized)[:40]
+    try:
+        season_value = int(season) if season is not None else None
+    except (TypeError, ValueError):
+        season_value = None
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        db.execute("""INSERT OR REPLACE INTO correction_rule
+            (query_key,media_type,tmdb_id,updated_at,season) VALUES (?,?,?,?,?)""",
+                   (key, media_type, str(tmdb_id), time.time(), season_value))
+        db.commit()
+
+
+FAILURE_ITEM_FIELDS = {
+    "fid", "original", "new_name", "source_cid", "path", "media_type", "tmdb_id",
+    "matched_title", "original_title", "year", "file_year", "season", "episode",
+    "episode_title", "poster_path", "confidence", "low_confidence", "named", "rule_dir",
+    "matched_alias", "matched_language", "warning", "candidates", "series_title_hint"
+}
+FAILURE_CONTEXT_FIELDS = {
+    "movie_cid", "tv_cid", "anime_cid", "movie_folder_template", "tv_folder_template",
+    "season_folder_template", "include_subtitles", "subtitle_keep_language",
+    "subtitle_keep_type", "keep_cids", "rename_enabled", "move_enabled"
+}
+
+
+def _safe_failure_item(item):
+    if not isinstance(item, dict):
+        return {}
+    safe = {key: item.get(key) for key in FAILURE_ITEM_FIELDS if key in item}
+    # 控制持久化体积，候选结果只保留前三条且不接受任意嵌套字段。
+    if isinstance(safe.get("candidates"), list):
+        safe["candidates"] = safe["candidates"][:3]
+    if not isinstance(safe.get("rule_dir"), dict):
+        safe.pop("rule_dir", None)
+    return safe
+
+
+def _safe_failure_context(context):
+    if not isinstance(context, dict):
+        return {}
+    return {key: context.get(key) for key in FAILURE_CONTEXT_FIELDS if key in context}
+
+
+def _save_failure_record(item, operation, error, source="manual", context=None,
+                         record_id="", count_retry=True):
+    safe_item = _safe_failure_item(item)
+    fid = str(safe_item.get("fid") or "")[:32]
+    now = time.time()
+    record_id = (str(record_id or "").strip() if record_id else secrets.token_hex(8))
+    if not re.fullmatch(r"[0-9a-f]{16,32}", record_id):
+        record_id = secrets.token_hex(8)
+    clean_error = _scrub_diagnostic_text(error)[:500] or "未知失败原因"
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        old = db.execute("SELECT created_at,retry_count FROM failure_records WHERE id=?",
+                         (record_id,)).fetchone()
+        created_at = float(old["created_at"]) if old else now
+        retry_count = (int(old["retry_count"] or 0) + (1 if count_retry else 0)) if old else 0
+        db.execute("""INSERT OR REPLACE INTO failure_records
+            (id,created_at,updated_at,source,operation,fid,original,proposed_name,error,status,
+             retry_count,last_retry_at,item_json,context_json)
+            VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)""",
+            (record_id, created_at, now, str(source or "manual")[:30],
+             str(operation or "organize")[:30], fid,
+             str(safe_item.get("original") or "")[:500],
+             str(safe_item.get("new_name") or "")[:500], clean_error,
+             retry_count, now if old else 0,
+             _stable_json(safe_item), _stable_json(_safe_failure_context(context))))
+        db.commit()
+    _record_diagnostic("warning" if operation == "attention" else "error", operation, clean_error,
+                       {"failure_id": record_id, "fid": fid,
+                        "original": safe_item.get("original") or ""})
+    return record_id
+
+
+def _save_attention_records(items, source="manual", context=None):
+    """把低可信度、警告或识别失败项目统一保存到待处理区，按文件 ID 去重。"""
+    saved = 0
+    for item in (items or []):
+        if not isinstance(item, dict):
+            continue
+        needs_attention = bool(item.get("low_confidence") or item.get("warning") or
+                               item.get("status") == "error")
+        fid = str(item.get("fid") or "")
+        if not needs_attention or not re.fullmatch(r"\d{1,20}", fid):
+            continue
+        reason = item.get("warning") or item.get("error") or "匹配度不足，需要人工选择"
+        _save_failure_record(item, "attention", reason, source, context,
+                             _cache_hash("attention", fid)[:16], count_retry=False)
+        saved += 1
+    return saved
+
+
+def _failure_rows(limit=100, include_resolved=False):
+    limit = max(1, min(int(limit or 100), 500))
+    where = "" if include_resolved else "WHERE status!='resolved'"
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        rows = db.execute("SELECT * FROM failure_records %s ORDER BY updated_at DESC LIMIT ?" % where,
+                          (limit,)).fetchall()
+    result = []
+    for row in rows:
+        entry = dict(row)
+        try:
+            entry["item"] = json.loads(entry.pop("item_json") or "{}")
+            entry["context"] = json.loads(entry.pop("context_json") or "{}")
+        except (TypeError, ValueError):
+            entry["item"], entry["context"] = {}, {}
+        result.append(entry)
+    return result
+
+
+def _failure_get(record_id):
+    rows = []
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        row = db.execute("SELECT * FROM failure_records WHERE id=?", (record_id,)).fetchone()
+        if row:
+            rows = [row]
+    if not rows:
+        return None
+    entry = dict(rows[0])
+    try:
+        entry["item"] = json.loads(entry.pop("item_json") or "{}")
+        entry["context"] = json.loads(entry.pop("context_json") or "{}")
+    except (TypeError, ValueError):
+        entry["item"], entry["context"] = {}, {}
+    return entry
+
+
+def _resolve_failure(record_id):
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        changed = db.execute("UPDATE failure_records SET status='resolved',updated_at=?,last_retry_at=? WHERE id=?",
+                             (time.time(), time.time(), record_id)).rowcount
+        db.commit()
+    return bool(changed)
+
+
+def _clear_failure_records(resolved_only=True):
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        if resolved_only:
+            changed = db.execute("DELETE FROM failure_records WHERE status='resolved'").rowcount
+        else:
+            changed = db.execute("DELETE FROM failure_records").rowcount
+        db.commit()
+    return int(changed or 0)
+
+
+def _diagnostic_db_counts():
+    result = {}
+    try:
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            for table in ("file_index", "tmdb_cache", "folder_cache", "task_checkpoint",
+                          "correction_rule", "failure_records", "target_file_index",
+                          "target_conflict_run", "target_conflict"):
+                result[table] = int(db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0])
+    except Exception as exc:
+        result["error"] = type(exc).__name__
+    return result
+
+
+def _diagnostic_file_states():
+    result = {}
+    for name, path in (("organizer_db", ORGANIZER_DB_FILE), ("notify_db", NOTIFY_DB_FILE),
+                       ("notify_config", NOTIFY_CONFIG_FILE), ("auto_config", AUTO_CONFIG_FILE),
+                       ("watch_config", WATCH_CONFIG_FILE),
+                       ("undo_log", os.path.join(BASE_DIR, "undo_log.json"))):
+        try:
+            stat = os.stat(path)
+            result[name] = {"exists": True, "size": stat.st_size, "modified_at": stat.st_mtime}
+        except OSError:
+            result[name] = {"exists": False, "size": 0}
+    return result
+
+
+def build_diagnostic_zip(params):
+    """生成不含任何凭据的 ZIP 故障包，以 base64 返回给本机前端下载。"""
+    params = params if isinstance(params, dict) else {}
+    frontend_logs = _scrub_diagnostic_text(params.get("frontend_logs") or "", 120000)
+    client = params.get("client") if isinstance(params.get("client"), dict) else {}
+    safe_client = {str(k)[:60]: _scrub_diagnostic_text(v)[:500]
+                   for k, v in list(client.items())[:20]}
+    notify_cfg = _load_notify_config()
+    with AUTO_LOCK:
+        auto_snapshot = {key: AUTO_JOB.get(key) for key in
+                         ("enabled", "running", "next_run", "last_run", "started_at", "last_result")}
+        watch_cfg_snapshot = WATCH_JOB.get("config") or {}
+        watch_snapshot = {
+            "enabled": bool(WATCH_JOB.get("enabled")),
+            "source_cids": watch_cfg_snapshot.get("source_cids"),
+            "watch_interval_seconds": watch_cfg_snapshot.get("watch_interval_seconds"),
+            "watch_active_interval_seconds": watch_cfg_snapshot.get("watch_active_interval_seconds"),
+            "watch_stable_rounds": watch_cfg_snapshot.get("watch_stable_rounds"),
+        }
+    with DIAGNOSTIC_LOCK:
+        events = list(DIAGNOSTIC_EVENTS)
+    failures = _failure_rows(300, include_resolved=True)
+    summary = {
+        "generated_at": time.time(), "proxy_version": PROXY_VERSION,
+        "python": sys.version.split()[0], "platform": platform.platform(),
+        "pyto_runtime": IS_PYTO_RUNTIME, "port": PORT,
+        "client": safe_client, "database_counts": _diagnostic_db_counts(),
+        "local_file_states": _diagnostic_file_states(),
+        "notification": {
+            "enabled": bool(notify_cfg.get("enabled")),
+            "provider": str(notify_cfg.get("provider") or ""),
+            "credentials_present": {
+                "app_token": bool(notify_cfg.get("app_token")), "uid": bool(notify_cfg.get("uid")),
+                "spt": bool(notify_cfg.get("spt")), "webhook": bool(notify_cfg.get("webhook"))
+            }
+        },
+        "auto_job": auto_snapshot,
+        "watch_job": watch_snapshot,
+        "privacy": "CK、TMDB 密钥、通知密钥与会话令牌均未导出"
+    }
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("诊断摘要.json", json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+        archive.writestr("前端状态日志.txt", frontend_logs or "（无前端日志）")
+        archive.writestr("后端事件.json", json.dumps(events, ensure_ascii=False, indent=2, default=str))
+        archive.writestr("整理失败记录.json", json.dumps(failures, ensure_ascii=False, indent=2, default=str))
+        archive.writestr("说明.txt", "此故障包不包含 CK、TMDB API Key、通知密钥或会话令牌。\n"
+                         "请在反馈问题时附上该 ZIP，并说明复现步骤和大致发生时间。\n")
+    data = buffer.getvalue()
+    _record_diagnostic("info", "diagnostic", "已生成故障包",
+                       {"bytes": len(data), "failure_records": len(failures)})
+    return {"state": 1, "filename": "115CK_Diagnostic_%s.zip" % stamp,
+            "mime": "application/zip", "data_base64": base64.b64encode(data).decode("ascii"),
+            "size": len(data)}
+
+
+def retry_failure_record(params):
+    record_id = str(params.get("failure_id") or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{16,32}", record_id):
+        raise ValueError("失败记录编号无效")
+    record = _failure_get(record_id)
+    if not record or record.get("status") == "resolved":
+        raise ValueError("失败记录不存在或已经处理完成")
+    cookie = str(params.get("cookie") or "")
+    if not cookie:
+        raise ValueError("CK 为空")
+    original_item = record.get("item") or {}
+    corrected = _safe_failure_item(params.get("item") or {})
+    item = dict(original_item)
+    item.update(corrected)
+    # 文件身份和来源不可被纠错界面改写，避免误操作其它文件。
+    for key in ("fid", "original", "source_cid", "path"):
+        if key in original_item:
+            item[key] = original_item[key]
+    fid = str(item.get("fid") or "")
+    original = str(item.get("original") or "")
+    new_name = str(item.get("new_name") or "")
+    if not re.fullmatch(r"\d{1,20}", fid):
+        raise ValueError("原文件 ID 无效")
+    if not original or not new_name or len(new_name) > 255 or _safe_media_name(new_name) != new_name:
+        raise ValueError("纠错后的目标文件名无效")
+    if os.path.splitext(original)[1].lower() != os.path.splitext(new_name)[1].lower():
+        raise ValueError("纠错时必须保留原视频扩展名")
+    context = dict(record.get("context") or {})
+    context.update(_safe_failure_context(params))
+    operation = str(record.get("operation") or "organize")
+    rename_only = operation == "rename" or (
+        operation == "attention" and context.get("move_enabled") is False)
+    if operation == "attention" and context.get("rename_enabled") is False:
+        item["new_name"] = original
+        item["named"] = True
+        new_name = original
+    if operation == "attention" and not rename_only:
+        media_type = str(item.get("media_type") or "")
+        if media_type not in ("movie", "tv", "anime"):
+            raise ValueError("请先确认媒体类型后再重试")
+        if not re.fullmatch(r"\d{1,10}", str(item.get("tmdb_id") or "")):
+            raise ValueError("请先完成正确的 TMDB 匹配；TMDB ID 不能为空")
+        if not str(item.get("matched_title") or "").strip() or not re.fullmatch(
+                r"(?:19|20)\d{2}", str(item.get("year") or "")):
+            raise ValueError("请先完成正确的 TMDB 匹配；标题和年份不能为空")
+        if media_type == "movie":
+            # 电影不允许继承此前误判产生的 Season 01 信息。
+            item["season"], item["episode"] = None, None
+        elif item.get("season") is None or item.get("episode") is None:
+            raise ValueError("剧集或动漫必须确认季数和集数后才能重试")
+    if rename_only:
+        try:
+            _115_json("https://webapi.115.com/files/batch_rename", cookie,
+                      {"files_new_name[%s]" % fid: new_name}, timeout=30)
+            subtitle_results = (_rename_sidecars(
+                cookie, str(item.get("source_cid") or ""), original, new_name, None,
+                context.get("subtitle_keep_language") is not False,
+                context.get("subtitle_keep_type") is not False)
+                if context.get("include_subtitles") is not False else [])
+            _resolve_failure(record_id)
+            _record_diagnostic("info", "retry", "失败项重试成功",
+                               {"failure_id": record_id, "fid": fid})
+            return {"state": 1, "success": 1, "failed": 0, "failure_id": record_id,
+                    "results": [{"fid": fid, "state": 1, "new_name": new_name,
+                                 "subtitle_results": subtitle_results}]}
+        except Exception as exc:
+            _save_failure_record(item, operation, str(exc), "retry", context, record_id)
+            return {"state": 1, "success": 0, "failed": 1, "failure_id": record_id,
+                    "results": [{"fid": fid, "state": 0,
+                                 "message": _scrub_diagnostic_text(exc)[:300],
+                                 "failure_id": record_id}]}
+    preflight_params = dict(context)
+    preflight_params["items"] = [item]
+    check = _target_conflict_check(cookie, [item], preflight_params, source="retry")
+    if check.get("target_check_error") or check.get("target_conflicts"):
+        return {"state": 1, "success": 0, "failed": 1, "failure_id": record_id,
+                "conflict_pause": True, "target_check_error": check.get("target_check_error", ""),
+                "target_conflicts": check.get("target_conflicts", []),
+                "message": "重试已暂停：目标目录存在重复资源或无法完成检查"}
+    movie_cid = str(context.get("movie_cid") or "")
+    tv_cid = str(context.get("tv_cid") or "")
+    anime_cid = str(context.get("anime_cid") or "")
+    if not re.fullmatch(r"\d{1,20}", movie_cid) or not re.fullmatch(r"\d{1,20}", tv_cid):
+        raise ValueError("请先在当前设置中选择电影和电视剧媒体库目录")
+    return organize_tmdb_items(
+        cookie, [item], movie_cid, tv_cid, anime_cid or None,
+        context.get("movie_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+        context.get("tv_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+        context.get("season_folder_template") or DEFAULT_SEASON_FOLDER_TEMPLATE,
+        context.get("include_subtitles") is not False,
+        keep_cids=context.get("keep_cids") or [],
+        subtitle_keep_language=context.get("subtitle_keep_language") is not False,
+        subtitle_keep_type=context.get("subtitle_keep_type") is not False,
+        failure_source="retry", record_failures=True, retry_failure_id=record_id)
+
+
+def reconcile_failure_records(params):
+    """核对待处理记录：文件已不在来源目录（已被整理/移走/删除）的记录自动标记为已解决。
+
+    只在来源目录读取成功时才判定；读取失败的目录整体跳过，不会误清。
+    每个来源目录只读一次（实时读取，不用缓存）。"""
+    cookie = str(params.get("cookie") or "")
+    if not cookie:
+        raise ValueError("CK 为空")
+    pending = [r for r in _failure_rows(200) if r.get("status") != "resolved"]
+    by_source = {}
+    for row in pending:
+        item = row.get("item") or {}
+        fid = str(item.get("fid") or row.get("fid") or "")
+        source_cid = str(item.get("source_cid") or "")
+        if re.fullmatch(r"\d{1,20}", fid) and re.fullmatch(r"\d{1,20}", source_cid):
+            by_source.setdefault(source_cid, []).append((row, fid))
+    resolved, skipped_dirs = [], []
+    for source_cid, entries in by_source.items():
+        try:
+            present = {str(x.get("fid")) for x in _list_115_dir(cookie, source_cid, use_cache=False)
+                       if x.get("fid") is not None}
+        except Exception as exc:
+            skipped_dirs.append(source_cid)
+            _record_diagnostic("warning", "reconcile", "来源目录读取失败，已跳过核对",
+                               {"cid": source_cid, "reason": _scrub_diagnostic_text(exc)[:160]})
+            continue
+        for row, fid in entries:
+            if fid not in present and _resolve_failure(row["id"]):
+                resolved.append(row["id"])
+    _record_diagnostic("info", "reconcile", "待处理记录核对完成",
+                       {"pending": len(pending), "resolved": len(resolved),
+                        "skipped_dirs": len(skipped_dirs)})
+    return {"state": 1, "pending": len(pending), "resolved": len(resolved),
+            "skipped_dirs": len(skipped_dirs)}
+
+
+def _failure_group_key(record):
+    """同一目录下同一部剧（或同一影片）的待处理项目归为一组。"""
+    item = (record or {}).get("item") or {}
+    name = str(item.get("original") or record.get("original") or "")
+    stem = re.split(r"\s*-\s*[Ss]\d{1,2}[Ee]\d{1,3}", name)[0].strip()
+    if not stem:
+        stem = str(item.get("matched_title") or os.path.splitext(name)[0])
+    return (str(item.get("path") or ""), str(item.get("source_cid") or ""), stem.casefold())
+
+
+def _derive_sibling_name(reference_new_name, reference_item, sibling):
+    """按参考项已确认的目标文件名推导同组其它集的目标文件名（只替换 SxxExx 与集标题）。
+    无法可靠推导时返回 None，调用方不得在未改名的情况下直接移动该文件。"""
+    ref_name = str(reference_new_name or "")
+    match = re.search(r"(?i)(S)(\d{1,2})(E)(\d{1,4})", ref_name)
+    try:
+        season, episode = int(sibling.get("season")), int(sibling.get("episode"))
+    except (TypeError, ValueError):
+        return None
+    if not match:
+        return None
+    new_marker = "%s%0*d%s%0*d" % (match.group(1), len(match.group(2)), season,
+                                   match.group(3), len(match.group(4)), episode)
+    stem, ref_ext = os.path.splitext(ref_name)
+    new_stem = stem[:match.start()] + new_marker + stem[match.end():]
+    ref_title = str(reference_item.get("episode_title") or "").strip()
+    if ref_title and ref_title in new_stem:
+        sib_title = str(sibling.get("episode_title") or "").strip()
+        if not sib_title:
+            return None  # 模板含集标题但拿不到本集标题：不猜
+        new_stem = new_stem.replace(ref_title, sib_title)
+    ext = os.path.splitext(str(sibling.get("original") or ""))[1] or ref_ext
+    name = new_stem + ext
+    return name if name and len(name) <= 255 and _safe_media_name(name) == name else None
+
+
+def retry_failure_group(params):
+    """先重试参考项，成功后把同目录同名剧集的其余待处理项一起重试。
+
+    参考项的 TMDB 匹配（tmdb_id / 标题 / 年份 / 媒体类型）会继承给同组项目，
+    这样“TMDB 中没有 SxxExx”这类整批入库的剧集只需确认一次。
+    """
+    reference_id = str(params.get("failure_id") or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{16,32}", reference_id):
+        raise ValueError("失败记录编号无效")
+    reference = _failure_get(reference_id)
+    if not reference:
+        raise ValueError("失败记录不存在")
+    results = []
+    first = None
+    if reference.get("status") != "resolved":
+        first = retry_failure_record(params)
+        results.append({"failure_id": reference_id,
+                        "original": reference.get("original"),
+                        "state": 1 if not int(first.get("failed") or 0) else 0,
+                        "message": "" if not int(first.get("failed") or 0) else
+                        str(((first.get("results") or [{}])[0]).get("message")
+                            or first.get("message") or "重试失败")})
+        if first.get("conflict_pause") or int(first.get("failed") or 0):
+            return {"state": 1, "group": results, "success": 0,
+                    "failed": len(results), "first": first,
+                    "message": "参考项未成功，已停止同组重试"}
+    reference_item = dict(reference.get("item") or {})
+    corrected = _safe_failure_item(params.get("item") or {})
+    for key in ("tmdb_id", "matched_title", "year", "media_type", "season"):
+        if corrected.get(key) not in (None, "", []):
+            reference_item[key] = corrected[key]
+    if corrected.get("episode_title"):
+        reference_item["episode_title"] = corrected["episode_title"]
+    reference_new_name = str(corrected.get("new_name") or reference_item.get("new_name")
+                             or reference.get("proposed_name") or "")
+    key = _failure_group_key(reference)
+    ok = sum(1 for x in results if x.get("state"))
+    failed = sum(1 for x in results if not x.get("state"))
+    _group_started = time.monotonic()
+    _req_before = (_REQ_STATS["count"], _REQ_STATS["wait"])
+    siblings = []
+    for row in _failure_rows(200):
+        if row.get("id") == reference_id or row.get("status") == "resolved":
+            continue
+        if _failure_group_key(row) != key:
+            continue
+        sibling = dict(row.get("item") or {})
+        # 继承参考项确认过的 TMDB 匹配，集号与文件名仍用各自的
+        for field in ("tmdb_id", "matched_title", "year", "media_type"):
+            if not sibling.get(field) and reference_item.get(field):
+                sibling[field] = reference_item[field]
+        if not sibling.get("season") and reference_item.get("season"):
+            sibling["season"] = reference_item["season"]
+        sibling["new_name"] = str(sibling.get("new_name") or row.get("proposed_name") or "")
+        sibling["low_confidence"] = False
+        original_name = str(sibling.get("original") or "")
+        sibling_context = dict(row.get("context") or {})
+        sibling_context.update(_safe_failure_context(params))
+        if sibling_context.get("rename_enabled") is not False and (
+                not sibling["new_name"] or sibling["new_name"] == original_name):
+            # 以前这里直接退回原文件名，导致同组其它集被“只移动不改名”。
+            derived = _derive_sibling_name(reference_new_name, reference_item, sibling)
+            if derived:
+                sibling["new_name"] = derived
+            else:
+                results.append({"failure_id": row["id"], "original": row.get("original"),
+                                "state": 0, "message": "无法推断目标文件名，已跳过（未移动），请单独修正后重试"})
+                failed += 1
+                continue
+        elif not sibling["new_name"]:
+            sibling["new_name"] = original_name
+        siblings.append((row, sibling))
+
+    def _record_outcome(row, entry_failed, message):
+        nonlocal ok, failed
+        results.append({"failure_id": row["id"], "original": row.get("original"),
+                        "state": 0 if entry_failed else 1, "message": message})
+        if entry_failed:
+            failed += 1
+        else:
+            ok += 1
+
+    def _retry_single(row, sibling):
+        request = dict(params)
+        request["failure_id"] = row["id"]
+        request["item"] = sibling
+        try:
+            outcome = retry_failure_record(request)
+            entry_failed = int(outcome.get("failed") or 0)
+            message = ""
+            if entry_failed:
+                message = str(((outcome.get("results") or [{}])[0]).get("message")
+                              or outcome.get("message") or "重试失败")
+        except Exception as exc:
+            entry_failed, message = 1, _scrub_diagnostic_text(exc)[:200]
+        _record_outcome(row, entry_failed, message)
+
+    # 同组项目合并为一次整理调用：目录只查一次、改名/移动并发提交，
+    # 比逐集完整走一遍流程少很多 115 请求（每个请求至少间隔 MIN_INTERVAL 秒）。
+    batch, singles = [], []
+    for row, sibling in siblings:
+        context = dict(row.get("context") or {})
+        context.update(_safe_failure_context(params))
+        operation = str(row.get("operation") or "organize")
+        rename_only = operation == "rename" or (
+            operation == "attention" and context.get("move_enabled") is False)
+        original = str(sibling.get("original") or "")
+        new_name = str(sibling.get("new_name") or "")
+        fid = str(sibling.get("fid") or "")
+        valid = (operation in ("attention", "organize") and not rename_only
+                 and context.get("rename_enabled") is not False
+                 and re.fullmatch(r"\d{1,20}", fid)
+                 and sibling.get("media_type") in ("tv", "anime")
+                 and re.fullmatch(r"\d{1,10}", str(sibling.get("tmdb_id") or ""))
+                 and str(sibling.get("matched_title") or "").strip()
+                 and re.fullmatch(r"(?:19|20)\d{2}", str(sibling.get("year") or ""))
+                 and sibling.get("season") is not None and sibling.get("episode") is not None
+                 and original and new_name and len(new_name) <= 255
+                 and _safe_media_name(new_name) == new_name
+                 and os.path.splitext(original)[1].lower() == os.path.splitext(new_name)[1].lower()
+                 and re.fullmatch(r"\d{1,20}", str(context.get("movie_cid") or ""))
+                 and re.fullmatch(r"\d{1,20}", str(context.get("tv_cid") or "")))
+        if valid:
+            batch.append((row, sibling, context))
+        else:
+            singles.append((row, sibling))
+
+    if batch:
+        context = batch[0][2]
+        same = [x for x in batch if x[2] == context]
+        singles.extend((r, s_) for r, s_, c in batch if c != context)
+        batch = same
+        batch_items = [x[1] for x in batch]
+        try:
+            check = _target_conflict_check(str(params.get("cookie") or ""), batch_items,
+                                           dict(context, items=batch_items), source="retry")
+            if check.get("target_check_error") or check.get("target_conflicts"):
+                raise ValueError("目标目录存在重复资源或无法完成检查")
+            outcome = organize_tmdb_items(
+                str(params.get("cookie") or ""), batch_items,
+                str(context.get("movie_cid") or ""), str(context.get("tv_cid") or ""),
+                str(context.get("anime_cid") or "") or None,
+                context.get("movie_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+                context.get("tv_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+                context.get("season_folder_template") or DEFAULT_SEASON_FOLDER_TEMPLATE,
+                context.get("include_subtitles") is not False,
+                keep_cids=context.get("keep_cids") or [],
+                subtitle_keep_language=context.get("subtitle_keep_language") is not False,
+                subtitle_keep_type=context.get("subtitle_keep_type") is not False,
+                failure_source="retry", record_failures=True,
+                retry_failure_ids={str(x[1].get("fid")): x[0]["id"] for x in batch})
+            by_fid = {str(x.get("fid")): x for x in outcome.get("results") or []}
+            for row, sibling, _ctx in batch:
+                got = by_fid.get(str(sibling.get("fid"))) or {}
+                _record_outcome(row, not got.get("state"),
+                                "" if got.get("state") else str(got.get("message") or "重试失败"))
+        except Exception as exc:
+            # 批量路径整体异常：逐个回退到原有的单项重试，保证不比以前更差。
+            _record_diagnostic("warning", "retry", "同组批量提交失败，改为逐个重试",
+                               {"reason": _scrub_diagnostic_text(exc)[:200]})
+            singles = [(r, s_) for r, s_, _c in batch] + singles
+    for row, sibling in singles:
+        _retry_single(row, sibling)
+    _record_diagnostic("info", "retry_timing", "同组重试耗时统计", {
+        "siblings": len(siblings), "batched": len(siblings) - len(singles),
+        "seconds": round(time.monotonic() - _group_started, 1),
+        "requests_115": _REQ_STATS["count"] - _req_before[0],
+        "throttle_wait_s": round(_REQ_STATS["wait"] - _req_before[1], 1)})
+    _record_diagnostic("info", "retry", "同组批量重试完成",
+                       {"success": ok, "failed": failed, "reference": reference_id})
+    return {"state": 1, "group": results, "success": ok, "failed": failed,
+            "message": "同组重试：成功 %d 个，失败 %d 个" % (ok, failed)}
+
+
+def _notify_failure_retry_result(result, records=None, automatic=False):
+    """失败项重试无论成功或失败，都写入通知中心并交给现有队列发送。"""
+    result = result if isinstance(result, dict) else {}
+    records = [x for x in (records or []) if isinstance(x, dict)]
+    success = int(result.get("success") or 0)
+    failed = int(result.get("failed") or 0)
+    names = [str(x.get("original") or (x.get("item") or {}).get("original") or "未知文件")
+             for x in records[:10]]
+    mode = "自动" if automatic else "手动"
+    if success and not failed:
+        title, stage = "失败项目重试成功", "success"
+    elif success:
+        title, stage = "失败项目重试部分成功", "error"
+    else:
+        title, stage = "失败项目重试失败", "error"
+    lines = ["%s重试：成功 %d 个，失败 %d 个。" % (mode, success, failed)]
+    if names:
+        lines.extend(["", "文件："] + ["- " + name for name in names])
+    failed_messages = []
+    entries = result.get("group") or result.get("results") or []
+    for entry in entries:
+        if isinstance(entry, dict) and not entry.get("state"):
+            message = str(entry.get("message") or "未知错误")
+            if message not in failed_messages:
+                failed_messages.append(message)
+    if failed_messages:
+        lines.extend(["", "失败原因："] + ["- " + x[:240] for x in failed_messages[:5]])
+    return _notify_quietly({}, title, "\n".join(lines), stage)
+
+
+def _auto_retry_network_failures(config, result):
+    """批次收尾时只补重试瞬时网络失败项，复用原TMDB结果，不重新识别。"""
+    result = result if isinstance(result, dict) else {}
+    entries = list(result.get("results") or [])
+    result["initial_success"] = sum(1 for x in entries if x.get("state"))
+    result["initial_failed"] = sum(1 for x in entries if not x.get("state"))
+    candidates = [x for x in entries
+                  if not x.get("state") and x.get("failure_id")
+                  and _is_transient_network_error(x.get("message"))]
+    result["auto_retry_attempted"] = len(candidates)
+    result["auto_retry_success"] = 0
+    result["auto_retry_failed"] = len(candidates)
+    if not candidates:
+        return result
+    _record_diagnostic("info", "auto-retry",
+                       "发现%d个网络失败项目，10秒后自动重试" % len(candidates))
+    if SERVER_STOPPING.wait(10) or _organize_cancelled():
+        return result
+    # 首轮目录状态可能已经变化；补重试前建立一份新的单批快照。
+    DIR_CACHE_LOCAL.items = {}
+    DIR_CACHE_LOCAL.verified = {}
+    replacements = {}
+    retried_records = []
+    retry_success = 0
+    for failed_entry in candidates:
+        failure_id = str(failed_entry.get("failure_id") or "")
+        record = _failure_get(failure_id)
+        if not record:
+            continue
+        retried_records.append(record)
+        try:
+            outcome = retry_failure_record({"failure_id": failure_id,
+                                            "cookie": str(config.get("cookie") or "")})
+        except Exception as exc:
+            outcome = {"state": 1, "success": 0, "failed": 1,
+                       "results": [{"state": 0, "failure_id": failure_id,
+                                    "message": _scrub_diagnostic_text(exc)[:300]}]}
+        if int(outcome.get("success") or 0) > 0 and not int(outcome.get("failed") or 0):
+            replacement = next((x for x in outcome.get("results") or [] if x.get("state")), None)
+            if replacement:
+                replacement = dict(replacement)
+                item = record.get("item") or {}
+                replacement.setdefault("original", item.get("original") or record.get("original") or "")
+                replacement.setdefault("source_path", item.get("path") or "/")
+                replacement.setdefault("media_type", item.get("media_type") or "")
+                replacements[failure_id] = replacement
+                retry_success += 1
+    result["results"] = [replacements.get(str(x.get("failure_id") or ""), x) for x in entries]
+    result["auto_retry_success"] = retry_success
+    result["auto_retry_failed"] = len(candidates) - retry_success
+    result["success"] = sum(1 for x in result["results"] if x.get("state"))
+    result["failed"] = sum(1 for x in result["results"] if not x.get("state"))
+    result["moved"] = sum(1 for x in result["results"]
+                          if x.get("state") and (x.get("destination_relative") or x.get("target_cid")))
+    result["renamed"] = sum(1 for x in result["results"]
+                            if x.get("state") and x.get("new_name")
+                            and x.get("new_name") != x.get("original"))
+    _record_diagnostic("info" if not result["auto_retry_failed"] else "warning", "auto-retry",
+                       "网络失败项目自动重试完成",
+                       {"success": retry_success, "failed": result["auto_retry_failed"]})
+    _notify_failure_retry_result(
+        {"success": retry_success, "failed": result["auto_retry_failed"],
+         "results": result["results"]}, retried_records, automatic=True)
+    return result
+
+
+def _notify_db():
+    db = sqlite3.connect(NOTIFY_DB_FILE, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS notices (
+        id TEXT PRIMARY KEY, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+        event_type TEXT NOT NULL, level TEXT NOT NULL, title TEXT NOT NULL,
+        content TEXT NOT NULL, url TEXT DEFAULT '', status TEXT NOT NULL,
+        provider TEXT DEFAULT '', retry_count INTEGER DEFAULT 0,
+        next_retry_at REAL DEFAULT 0, send_record_id TEXT DEFAULT '',
+        message_content_id TEXT DEFAULT '', last_error TEXT DEFAULT '',
+        response_json TEXT DEFAULT '')""")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(notices)").fetchall()}
+    if "stage" not in columns:
+        db.execute("ALTER TABLE notices ADD COLUMN stage TEXT DEFAULT ''")
+    db.execute("""CREATE TABLE IF NOT EXISTS task_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL,
+        mode TEXT NOT NULL, scanned INTEGER DEFAULT 0, recognized INTEGER DEFAULT 0,
+        renamed INTEGER DEFAULT 0, moved INTEGER DEFAULT 0, subtitles INTEGER DEFAULT 0,
+        cleaned INTEGER DEFAULT 0, success INTEGER DEFAULT 0, failed INTEGER DEFAULT 0,
+        attention INTEGER DEFAULT 0, duration_seconds REAL DEFAULT 0)""")
+    db.execute("CREATE TABLE IF NOT EXISTS notify_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_notices_due ON notices(status,next_retry_at)")
+    db.commit()
+    return db
+
+
+def _load_notify_config():
+    try:
+        with open(NOTIFY_CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data = data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        data = {}
+    # 内置 SPT 作为默认值；本机保存的有效配置仍可覆盖其它通知设置。
+    data.setdefault("spt", DEFAULT_WXPUSHER_SPT)
+    return data
+
+
+def _save_notify_config(config):
+    allowed = {key: config.get(key) for key in (
+        "enabled", "provider", "spt", "app_token", "uid", "webhook",
+        "on_start", "on_progress", "on_success", "on_error", "on_attention",
+        "success_mode", "daily_report", "daily_report_hour", "daily_report_time",
+        "health_monitor", "stage_notice_version", "client_timezone",
+        "client_utc_offset_minutes", "client_time_ms") if key in config}
+    current = _load_notify_config()
+    try:
+        allowed["client_utc_offset_minutes"] = max(
+            -840, min(840, int(allowed.get("client_utc_offset_minutes") or 0)))
+    except (TypeError, ValueError):
+        allowed["client_utc_offset_minutes"] = 0
+    # 掩码或空值表示保留原凭据，避免前端再次拿到秘密。
+    for key in ("spt", "app_token", "uid", "webhook"):
+        value = str(allowed.get(key) or "")
+        if not value or "•" in value:
+            if current.get(key):
+                allowed[key] = current[key]
+            else:
+                allowed.pop(key, None)
+    tmp = NOTIFY_CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(allowed, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, NOTIFY_CONFIG_FILE)
+    return allowed
+
+
+def _migrate_notify_config_v55():
+    """旧版把开始/进度默认关闭；升级时只自动开启一次，之后尊重用户选择。"""
+    config = _load_notify_config()
+    if config and int(config.get("stage_notice_version") or 0) < 55:
+        config["on_start"] = True
+        config["on_progress"] = True
+        config["stage_notice_version"] = 55
+        _save_notify_config(config)
+
+
+def _migrate_notices_v58():
+    """digest 模式已移除：把历史遗留的 digest 记录标记为 cancelled，避免永久占位。"""
+    try:
+        with NOTIFY_LOCK, _notify_db() as db:
+            db.execute("UPDATE notices SET status='cancelled',updated_at=? WHERE status='digest'",
+                       (time.time(),))
+            db.commit()
+    except Exception:
+        pass
+
+
+def _migrate_notices_v84():
+    """升级时取消超过5分钟的旧阶段通知，防止后端恢复后集中补发过期进度。"""
+    try:
+        with NOTIFY_LOCK, _notify_db() as db:
+            db.execute("""UPDATE notices SET status='cancelled',updated_at=?
+                WHERE status IN ('pending','retrying') AND stage IN ('start','progress')
+                  AND created_at<?""", (time.time(), time.time() - 300))
+            db.commit()
+    except Exception:
+        pass
+
+
+def _masked_notify_config():
+    config = _load_notify_config()
+    def mask(value):
+        value = str(value or "")
+        return (value[:6] + "••••" + value[-4:]) if len(value) > 12 else ("••••••" if value else "")
+    for key in ("spt", "app_token", "uid", "webhook"):
+        config[key] = mask(config.get(key))
+    config["configured"] = bool(_load_notify_config().get("provider"))
+    return config
+
+
+def _resolved_notify_config(config=None):
+    saved = _load_notify_config()
+    incoming = config if isinstance(config, dict) else {}
+    merged = dict(saved)
+    for key, value in incoming.items():
+        if key in ("spt", "app_token", "uid", "webhook") and (not value or "•" in str(value)):
+            continue
+        merged[key] = value
+    return merged
+
+
+def _notification_allowed(config, stage):
+    if not config.get("enabled"):
+        return False
+    setting = {"start": "on_start", "progress": "on_progress", "success": "on_success",
+               "error": "on_error", "attention": "on_attention"}.get(stage)
+    return bool(config.get(setting, True)) if setting else True
+
+
+def queue_notification(config, title, content, stage="", event_type="task", url="", force=False):
+    config = _resolved_notify_config(config)
+    if not _notification_allowed(config, stage):
+        return {"state": 1, "skipped": True}
+    # 无变化成功消息可按设置忽略；其余成功消息进入队列，供日报汇总统计。
+    if not force and stage == "success" and config.get("success_mode") == "errors_only":
+        return {"state": 1, "skipped": True, "reason": "errors_only"}
+    now = time.time()
+    notice_id = "N%s-%s" % (time.strftime("%Y%m%d-%H%M%S", time.localtime(now)), secrets.token_hex(2).upper())
+    level = "critical" if stage == "error" else ("attention" if stage == "attention" else "normal")
+    with NOTIFY_LOCK, _notify_db() as db:
+        # 未及时送出的阶段消息不应在任务结束后成批补发：同一任务类型只保留
+        # 最新进度；完成/失败到达时取消仍排队的开始与进度消息。
+        if stage == "progress":
+            db.execute("""UPDATE notices SET status='cancelled',updated_at=?
+                WHERE event_type=? AND stage='progress' AND status IN ('pending','retrying')""",
+                       (now, str(event_type or "task")))
+        elif stage in ("success", "error"):
+            db.execute("""UPDATE notices SET status='cancelled',updated_at=?
+                WHERE event_type=? AND stage IN ('start','progress')
+                  AND status IN ('pending','retrying')""",
+                       (now, str(event_type or "task")))
+        if stage in ("error", "attention"):
+            duplicate = db.execute("SELECT id FROM notices WHERE title=? AND content=? AND created_at>=? LIMIT 1",
+                                   (str(title)[:100], str(content)[:38000], now - 900)).fetchone()
+            if duplicate:
+                return {"state": 1, "skipped": True, "reason": "duplicate", "notice_id": duplicate["id"]}
+        # digest 模式已移除：成功通知统一即时入队发送；如需免打扰请用 errors_only。
+        db.execute("""INSERT INTO notices
+            (id,created_at,updated_at,event_type,level,title,content,url,status,next_retry_at,stage)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (notice_id, now, now, event_type, level, str(title)[:100], str(content)[:38000],
+             "", "pending", now, str(stage or "")))
+        db.commit()
+    NOTIFY_WAKE.set()
+    return {"state": 1, "queued": True, "notice_id": notice_id}
+
+
+def _is_retryable_notification_error(exc):
+    if isinstance(exc, (URLError, TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, HTTPError):
+        return exc.code == 429 or 500 <= exc.code <= 599
+    text = str(exc).lower()
+    return any(word in text for word in ("timeout", "tempor", "network", "connection", "429", "502", "503", "504"))
+
+
+def _send_queued_notice(row, config):
+    stage = str(row["stage"] or "") if "stage" in row.keys() else ""
+    if stage not in ("start", "progress", "success", "error", "attention"):
+        stage = ("error" if row["level"] == "critical" else
+                 ("attention" if row["level"] == "attention" else "success"))
+    result = send_task_notification(config, row["title"], row["content"], stage,
+                                    url=row["url"], notice_id=row["id"])
+    return result
+
+
+def process_notification_queue(limit=10):
+    now = time.time()
+    config = _load_notify_config()
+    if not config.get("enabled"):
+        return 0
+    with NOTIFY_LOCK, _notify_db() as db:
+        rows = db.execute("SELECT * FROM notices WHERE status IN ('pending','retrying') AND next_retry_at<=? ORDER BY created_at LIMIT ?",
+                          (now, int(limit))).fetchall()
+    processed = 0
+    for row in rows:
+        processed += 1
+        try:
+            result = _send_queued_notice(row, config)
+            with NOTIFY_LOCK, _notify_db() as db:
+                db.execute("""UPDATE notices SET status='submitted',updated_at=?,provider=?,
+                    send_record_id=?,message_content_id=?,last_error='',response_json=? WHERE id=?""",
+                    (time.time(), result.get("provider", ""), str(result.get("send_record_id") or ""),
+                     str(result.get("message_content_id") or ""), json.dumps(result, ensure_ascii=False)[:4000], row["id"]))
+                db.commit()
+        except Exception as exc:
+            retry_count = int(row["retry_count"] or 0) + 1
+            retryable = _is_retryable_notification_error(exc) and retry_count <= len(NOTIFY_RETRY_DELAYS)
+            status = "retrying" if retryable else "failed"
+            next_retry = time.time() + NOTIFY_RETRY_DELAYS[retry_count - 1] if retryable else 0
+            with NOTIFY_LOCK, _notify_db() as db:
+                db.execute("UPDATE notices SET status=?,updated_at=?,retry_count=?,next_retry_at=?,last_error=? WHERE id=?",
+                           (status, time.time(), retry_count, next_retry, str(exc)[:500], row["id"]))
+                db.commit()
+    return processed
+
+
+def notification_records(limit=100):
+    with NOTIFY_LOCK, _notify_db() as db:
+        rows = db.execute("SELECT * FROM notices ORDER BY created_at DESC LIMIT ?", (min(max(int(limit), 1), 200),)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def notification_summary(days=1):
+    since = time.time() - max(1, int(days)) * 86400
+    with NOTIFY_LOCK, _notify_db() as db:
+        rows = db.execute("SELECT event_type,level,status,COUNT(*) n FROM notices WHERE created_at>=? GROUP BY event_type,level,status", (since,)).fetchall()
+    totals = {"total": 0, "failed": 0, "attention": 0, "submitted": 0}
+    for row in rows:
+        totals["total"] += row["n"]
+        if row["status"] == "failed": totals["failed"] += row["n"]
+        if row["level"] == "attention": totals["attention"] += row["n"]
+        if row["status"] == "submitted": totals["submitted"] += row["n"]
+    totals["groups"] = [dict(row) for row in rows]
+    return totals
+
+
+def record_task_run(result, mode="auto", duration_seconds=0):
+    result = result if isinstance(result, dict) else {}
+    subtitles = sum(len(x.get("subtitle_results") or []) for x in (result.get("results") or [])
+                    if isinstance(x, dict))
+    cleaned = sum(1 for x in (result.get("cleanup") or []) if isinstance(x, dict) and x.get("state"))
+    values = (time.time(), str(mode)[:20], int(result.get("scanned") or 0),
+              int(result.get("recognized") or 0), int(result.get("renamed") or 0),
+              int(result.get("moved") or 0), int(result.get("subtitles") or subtitles),
+              int(result.get("cleaned") or cleaned), int(result.get("success") or 0),
+              int(result.get("failed") or 0), int(result.get("attention_count") or 0),
+              float(duration_seconds or 0))
+    with NOTIFY_LOCK, _notify_db() as db:
+        db.execute("""INSERT INTO task_runs
+            (created_at,mode,scanned,recognized,renamed,moved,subtitles,cleaned,success,failed,attention,duration_seconds)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", values)
+        db.commit()
+
+
+def task_run_summary(days=1):
+    since = time.time() - max(1, int(days)) * 86400
+    with NOTIFY_LOCK, _notify_db() as db:
+        row = db.execute("""SELECT COUNT(*) runs, COALESCE(SUM(scanned),0) scanned,
+            COALESCE(SUM(recognized),0) recognized, COALESCE(SUM(renamed),0) renamed,
+            COALESCE(SUM(moved),0) moved, COALESCE(SUM(subtitles),0) subtitles,
+            COALESCE(SUM(cleaned),0) cleaned, COALESCE(SUM(success),0) success,
+            COALESCE(SUM(failed),0) failed, COALESCE(SUM(attention),0) attention,
+            COALESCE(SUM(duration_seconds),0) duration_seconds
+            FROM task_runs WHERE created_at>=?""", (since,)).fetchone()
+    return dict(row)
+
+
+def _meta_get(key):
+    with NOTIFY_LOCK, _notify_db() as db:
+        row = db.execute("SELECT value FROM notify_meta WHERE key=?", (str(key),)).fetchone()
+    return row["value"] if row else ""
+
+
+def _meta_set(key, value):
+    with NOTIFY_LOCK, _notify_db() as db:
+        db.execute("INSERT OR REPLACE INTO notify_meta(key,value) VALUES (?,?)", (str(key), str(value)))
+        db.commit()
+
+
+def _report_content(days, label):
+    data = task_run_summary(days)
+    return ("**%s任务统计**\n\n- 执行任务：%(runs)d 次\n- 扫描视频：%(scanned)d 个\n"
+            "- 识别结果：%(recognized)d 个\n- 成功处理：%(success)d 个\n- 重命名：%(renamed)d 个\n"
+            "- 分类移动：%(moved)d 个\n- 整理字幕：%(subtitles)d 个\n- 清理空目录：%(cleaned)d 个\n"
+            "- 失败：%(failed)d 个\n- 待人工确认：%(attention)d 个\n- 累计耗时：%(minutes)d 分钟\n\n"
+            "完整记录可在系统的状态日志中查看。" % dict(
+                data, minutes=round(float(data.get("duration_seconds") or 0) / 60)))
+
+
+def queue_task_report(config, event_type="manual_report"):
+    """仅在最近24小时内确实执行过任务时发送日报，避免空日报打扰。"""
+    summary = task_run_summary(1)
+    if int(summary.get("runs") or 0) <= 0:
+        return {"state": 1, "skipped": True, "reason": "no_tasks",
+                "message": "最近24小时没有任务记录，无需发送日报。"}
+    return queue_notification(config, "每日整理报告",
+                              _report_content(1, "最近24小时"),
+                              "success", event_type, "", force=True)
+
+
+def _notification_service_worker():
+    """处理持久队列、报表和本机可检测的定时任务健康异常。"""
+    last_daily = _meta_get("last_daily_report")
+    last_health_key = ""
+    while not SERVER_STOPPING.is_set() and not NOTIFY_STOP.is_set():
+        try:
+            process_notification_queue()
+            config = _load_notify_config()
+            now = time.time()
+            # 由前端手机上报 UTC 偏移；后端即使运行在其他时区，日报日期和
+            # 触发小时也始终跟随手机系统时间。偏移会在每次打开/保存设置时更新。
+            try:
+                client_offset = max(-840, min(840, int(config.get("client_utc_offset_minutes") or 0)))
+            except (TypeError, ValueError):
+                client_offset = 0
+            local = time.gmtime(now + client_offset * 60)
+            date_key = time.strftime("%Y-%m-%d", local)
+            # 不能用 `or 20`：0 点（午夜）是合法设置，会被 or 吞掉。
+            report_time = str(config.get("daily_report_time") or "")
+            match = re.fullmatch(r"(\d{2}):(\d{2})", report_time)
+            if match and int(match.group(1)) < 24 and int(match.group(2)) < 60:
+                report_minute = int(match.group(1)) * 60 + int(match.group(2))
+            else:
+                hour = int(config.get("daily_report_hour") if config.get("daily_report_hour") is not None else 20)
+                report_minute = max(0, min(23, hour)) * 60
+            local_minute = local.tm_hour * 60 + local.tm_min
+            if config.get("daily_report") and local_minute >= report_minute and last_daily != date_key:
+                queued = queue_task_report(config, "daily_report")
+                if queued.get("queued"):
+                    last_daily = date_key
+                    _meta_set("last_daily_report", date_key)
+            if config.get("health_monitor"):
+                with AUTO_LOCK:
+                    enabled = AUTO_JOB.get("enabled")
+                    running = AUTO_JOB.get("running")
+                    next_run = AUTO_JOB.get("next_run")
+                    started_at = AUTO_JOB.get("started_at")
+                health_key = ""
+                health_text = ""
+                if enabled and not running and next_run and now > float(next_run) + 600:
+                    health_key = "overdue-%s" % int(float(next_run) // 3600)
+                    health_text = "定时任务已超过预计运行时间10分钟，请打开系统检查后端状态。"
+                elif running and started_at and now > float(started_at) + 7200:
+                    health_key = "stuck-%s" % int(float(started_at) // 3600)
+                    health_text = "整理任务已连续运行超过2小时，可能卡住，请打开系统检查。"
+                if health_key and health_key != last_health_key:
+                    last_health_key = health_key
+                    queue_notification(config, "智能托管健康异常", health_text,
+                                       "error", "health", "")
+        except Exception:
+            pass
+        NOTIFY_WAKE.wait(15)
+        NOTIFY_WAKE.clear()
+
+
+def retry_notification(notice_id):
+    # 只允许失败/重试中的通知重发，避免已成功的通知被重复推送。
+    with NOTIFY_LOCK, _notify_db() as db:
+        changed = db.execute("""UPDATE notices SET status='pending',next_retry_at=?,last_error='',updated_at=?
+            WHERE id=? AND status IN ('failed','retrying')""",
+            (time.time(), time.time(), str(notice_id))).rowcount
+        db.commit()
+    if changed:
+        NOTIFY_WAKE.set()
+    return bool(changed)
+
+
+def _already_tmdb_named(name):
+    """识别本工具及常见媒体整理器生成的 TMDB 标记。"""
+    stem = os.path.splitext(os.path.basename(str(name or "")))[0]
+    return bool(re.search(r"(?:\[\s*tmdbid-\d+\s*\]|\btmdb(?:id)?[ ._-]+\d+\b)", stem, re.I))
+
+
+def _extract_tmdb_id(name):
+    """从已规范命名中解析 TMDB ID；没有标记时返回 None。"""
+    # 保留完整路径，使 Season 子目录中的文件也能继承任一父目录的 TMDB 标记。
+    stem = os.path.splitext(str(name or ""))[0]
+    match = re.search(r"\[\s*tmdbid-(\d+)\s*\]", stem, re.I)
+    if not match:
+        match = re.search(r"\btmdb(?:id)?[ ._-]+(\d+)\b", stem, re.I)
+    return match.group(1) if match else None
+
+
+def _parse_folder_title_year(name):
+    """从媒体库文件夹名解析 (标题, 年份)；无年份时年份为空串。"""
+    text = re.sub(r"(?:[\[{]\s*tmdb(?:id)?[ ._-]+\d+\s*[\]}]|\btmdb(?:id)?[ ._-]+\d+\b)",
+                  "", str(name or ""), flags=re.I)
+    text = text.strip()
+    match = re.match(r"^(.*?)\s*\(((?:19|20|21)\d{2})\)\s*$", text)
+    if match:
+        return match.group(1).strip(), match.group(2)
+    return text, ""
+
+
+def _matches_name_template(name, template):
+    """把受限模板转换成整串正则，支持无 TMDB 标记的自定义格式跳过判断。"""
+    stem = os.path.splitext(os.path.basename(str(name or "")))[0]
+    values = {"title": r".+?", "original_title": r".+?", "year": r"(?:19|20|21)\d{2}",
+              "tmdb_id": r"\d+", "season": r"\d+", "episode": r"\d+",
+              "episode_title": r".+?", "original": r".+?"}
+    variables = []
+
+    def protect(match):
+        key, width = match.group(1), int(match.group(2) or 0)
+        if key not in values:
+            return match.group(0)
+        if width > 20:
+            return match.group(0)
+        token = "\ue000%d\ue001" % len(variables)
+        # `:02` is a minimum display width (Python-style zero padding), never
+        # an upper digit limit: E01, E158 and E10000 all match the same field.
+        variables.append((token, r"\d{%d,}" % width
+                          if width and key in ("season", "episode") else values[key]))
+        return token
+
+    protected = re.sub(r"\{([a-z_]+)(?::0?(\d+))?\}", protect, str(template or ""))
+    brace_check = protected.replace("{{", "").replace("}}", "")
+    if not variables or "{" in brace_check or "}" in brace_check:
+        return False
+    protected = protected.replace("{{", "{").replace("}}", "}")
+    pattern = re.escape(protected)
+    for token, variable_pattern in variables:
+        pattern = pattern.replace(re.escape(token), variable_pattern)
+    return bool(re.fullmatch(pattern, stem, re.I))
+
+
+def _host_is_trusted(host_header):
+    """LAN 模式下的 Host 校验（防 DNS 重绑定）：只接受回环、私网 IP、单标签主机名、.local。"""
+    import ipaddress
+    host = (host_header or "").strip()
+    if host.startswith("["):
+        host = host[1:host.find("]")] if "]" in host else host
+    else:
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    host = host.lower()
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        pass
+    return host == "localhost" or host.endswith(".local") or "." not in host
+
+
+def _origin_matches_host(origin, host_header):
+    """同源判断：Origin/Referer 的 netloc 必须等于请求的 Host，且 Host 可信。"""
+    if not origin or not host_header or not _host_is_trusted(host_header):
+        return False
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    return parsed.scheme == "http" and parsed.netloc.lower() == host_header.strip().lower()
+
+
+def _has_allowed_source(headers):
+    """API 专用：必须带有 Origin 或 Referer，且匹配本服务地址，否则拒绝。
+    （不再放行两头都缺失的 API 请求；静态文件导航不走此校验）
+    LAN 模式下改为“同源 + 可信 Host”判断。"""
+    origin = headers.get("Origin")
+    if origin:
+        if origin in ALLOWED_ORIGINS:
+            return True
+        return LAN_MODE and _origin_matches_host(origin, headers.get("Host"))
+    referer = headers.get("Referer")
+    if referer:
+        if any(referer.startswith(o + "/") or referer == o for o in ALLOWED_ORIGINS):
+            return True
+        if LAN_MODE:
+            p = urlparse(referer)
+            return _origin_matches_host("%s://%s" % (p.scheme, p.netloc), headers.get("Host"))
+    return False
+
+
+# ---- 局域网访问密码 ----
+LAN_CONFIG_FILE = os.path.join(BASE_DIR, "lan_config.json")
+LAN_COOKIE_NAME = "ck115_lan"
+LAN_SESSIONS = set()
+LAN_FAILS = {}  # ip -> (count, locked_until)
+LAN_LOCK = threading.Lock()
+
+
+def _load_lan_password(cli_password=None):
+    """首次启动随机生成访问密码并保存；之后沿用。--password 可覆盖并保存。"""
+    cfg = {}
+    try:
+        with open(LAN_CONFIG_FILE, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    pw = cli_password or str(cfg.get("password") or "")
+    if not pw:
+        pw = secrets.token_urlsafe(6)
+    if cfg.get("password") != pw:
+        cfg["password"] = pw
+        try:
+            with open(LAN_CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+    return pw
+
+
+LAN_PASSWORD = ""
+
+
+def _is_loopback_addr(addr):
+    return addr in ("127.0.0.1", "::1") or str(addr).startswith("::ffff:127.")
+
+
+def _local_ips():
+    ips = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            ips.append(s.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips and not ip.startswith("127.") and not ip.startswith("169.254."):
+                ips.append(ip)
+    except OSError:
+        pass
+    return ips
+
+
+LAN_LOGIN_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>115CK 局域网登录</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d12;color:#e6edf3;font:16px system-ui,sans-serif}
+form{background:#161b22;padding:28px;border-radius:14px;width:min(320px,86vw)}h1{font-size:18px;margin:0 0 16px}
+input,button{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #30363d;font-size:16px;margin-bottom:12px}
+input{background:#0d1117;color:inherit}button{background:#2f81f7;border:0;color:#fff;font-weight:600}p{color:#f85149;margin:0 0 12px;font-size:14px}</style></head>
+<body><form method="post" action="/__lan_login"><h1>115CK · 输入访问密码</h1>%MSG%
+<input name="password" type="password" placeholder="访问密码（见电脑上的 115CK 窗口）" autofocus required>
+<button type="submit">进入</button></form></body></html>"""
+
+
+# ---- 全局限速：所有发往 115 的请求最小间隔，防止触发官方风控 ----
+MIN_INTERVAL = 1.2          # 秒；批量检测时每条 CK 最多会发 2 个上游请求
+_last_req = [0.0]
+_rate_lock = threading.Lock()
+# 诊断统计：发往 115 的请求数、因限速累计等待秒数（用于定位“重试为什么慢”）。
+_REQ_STATS = {"count": 0, "wait": 0.0}
+
+
+def _throttle():
+    """保证任意两个发往 115 的请求之间至少间隔 MIN_INTERVAL 秒"""
+    with _rate_lock:
+        if SERVER_STOPPING.is_set():
+            raise RuntimeError("backend stopping")
+        wait = MIN_INTERVAL - (time.monotonic() - _last_req[0])
+        if wait > 0:
+            _REQ_STATS["wait"] += wait
+            if SERVER_STOPPING.wait(wait):
+                raise RuntimeError("backend stopping")
+        _last_req[0] = time.monotonic()
+        _REQ_STATS["count"] += 1
+
+
+# 连接/TLS 握手单独用短超时（默认 8 秒）：握手卡死时快速失败并重试，
+# 不必等满整个读取超时；连上之后仍按调用方给的 timeout 读取响应。
+CONNECT_TIMEOUT = 8
+
+
+class _SplitTimeoutHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        if getattr(self, "_tunnel_host", None):
+            return super().connect()  # 经代理隧道时沿用标准流程
+        read_timeout = self.timeout
+        connect_timeout = CONNECT_TIMEOUT
+        if isinstance(read_timeout, (int, float)) and read_timeout:
+            connect_timeout = min(CONNECT_TIMEOUT, read_timeout)
+        sock = socket.create_connection((self.host, self.port), connect_timeout,
+                                        self.source_address)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+        self.sock.settimeout(read_timeout)
+
+
+class _SplitTimeoutHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_SplitTimeoutHTTPSConnection, req, context=self._context)
+
+
+try:
+    _OPEN_115 = build_opener(_SplitTimeoutHTTPSHandler()).open
+except Exception:  # 极端环境下回退到标准 urlopen
+    _OPEN_115 = urlopen
+
+
+def fetch(url, data=None, timeout=15, cookie=None, extra_headers=None, throttle=True):
+    """统一的上游请求：data 非空即为 POST；cookie / extra_headers 两种用法都支持。
+    throttle=False 用于非 115 的目标（如媒体库刷新），不参与 115 的全局限速。"""
+    if throttle:
+        _throttle()
+    headers = dict(UA)
+    if cookie:
+        headers["Cookie"] = cookie
+    if extra_headers:
+        headers.update(extra_headers)
+    req = Request(url, data=data, headers=headers)
+    if SERVER_STOPPING.is_set():
+        raise RuntimeError("backend stopping")
+    with _OPEN_115(req, timeout=timeout) as r:
+        if SERVER_STOPPING.is_set():
+            raise RuntimeError("backend stopping")
+        return r.read(), r.headers.get("Content-Type", "application/octet-stream")
+
+
+# ==================== TMDB 媒体识别与命名 ====================
+
+AIRING_CACHE_TTL = 6 * 3600  # 连载中的剧/季：缓存 6 小时，TMDB 新增集数后能较快识别
+
+
+def _tmdb_cache_ttl(path, data):
+    """搜索 7 天；已完结的剧/季 30 天；连载中（含近 3 天刚播、未来待播、缺播出日期）缩短为 6 小时。"""
+    path = str(path or "")
+    if path.startswith("search/"):
+        return 7 * 86400
+    try:
+        if re.fullmatch(r"tv/\d+/season/\d+", path):
+            episodes = data.get("episodes") or []
+            cutoff = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 3 * 86400))
+            if not episodes or any(not e.get("air_date") or str(e["air_date"]) >= cutoff
+                                   for e in episodes):
+                return AIRING_CACHE_TTL
+        elif re.fullmatch(r"tv/\d+", path):
+            if str(data.get("status") or "") not in ("Ended", "Canceled"):
+                return AIRING_CACHE_TTL
+    except Exception:
+        return AIRING_CACHE_TTL
+    return 30 * 86400
+
+
+def _tmdb_get(path, token, params=None, timeout=20, refresh=False):
+    """调用 TMDB v3 API；兼容 v3 API Key 与 API Read Access Token。"""
+    token = str(token or "").strip()
+    if not token:
+        raise ValueError("缺少 TMDB API Key / Read Access Token")
+    query = dict(params or {})
+    cache_key = _cache_hash("tmdb-v1", path, _stable_json(query))
+    use_cache = TMDB_API_URL.rstrip("/") == "https://api.themoviedb.org/3"
+    if use_cache and not refresh:
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            row = db.execute("SELECT payload,expires_at FROM tmdb_cache WHERE cache_key=?", (cache_key,)).fetchone()
+        if row and float(row["expires_at"]) > time.time():
+            try:
+                cached = json.loads(row["payload"])
+                if isinstance(cached, dict):
+                    return cached
+            except (TypeError, ValueError):
+                pass
+    headers = {"Accept": "application/json", "User-Agent": "115-TMDB-Renamer/1.0"}
+    # v4 Read Access Token 通常是长 JWT；v3 key 是 32 位十六进制字符串。
+    if token.startswith("eyJ") or len(token) > 80:
+        headers["Authorization"] = "Bearer " + token
+    else:
+        query["api_key"] = token
+    url = TMDB_API_URL.rstrip("/") + "/" + path.lstrip("/")
+    if query:
+        url += "?" + urlencode(query)
+    req = Request(url, headers=headers)
+    try:
+        with urlopen(req, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+    except HTTPError as exc:
+        if exc.code == 401:
+            raise ValueError("TMDB 凭据无效或未获授权")
+        if exc.code == 404:
+            raise ValueError("TMDB 页面或 ID 不存在")
+        if exc.code == 429:
+            raise ValueError("TMDB 请求过于频繁，请稍后重试")
+        raise ValueError("TMDB 服务返回 HTTP %d" % exc.code)
+    except URLError:
+        raise ValueError("无法连接 TMDB，请检查网络")
+    if not isinstance(data, dict):
+        raise ValueError("TMDB 返回格式异常")
+    if use_cache:
+        ttl = _tmdb_cache_ttl(path, data)
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            db.execute("INSERT OR REPLACE INTO tmdb_cache(cache_key,payload,expires_at,updated_at) VALUES (?,?,?,?)",
+                       (cache_key, _stable_json(data), time.time() + ttl, time.time()))
+            db.commit()
+    return data
+
+
+def _safe_media_name(name):
+    """生成 115/Windows/macOS 都较安全的单段文件名。"""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', " ", str(name or ""))
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return name[:240].rstrip(" .")
+
+
+def _render_name_template(template, values):
+    """渲染受限命名模板；不使用 str.format，避免属性访问或任意格式表达式。"""
+    template = str(template or "").strip()
+    if not template or len(template) > 240:
+        raise ValueError("命名模板不能为空且不能超过 240 个字符")
+    allowed = {"title", "original_title", "year", "tmdb_id", "season", "episode",
+               "episode_title", "original"}
+    used = [False]
+    variables = []
+
+    def protect(match):
+        key, width = match.group(1), match.group(2)
+        if key not in allowed:
+            raise ValueError("不支持的模板变量：{%s}" % key)
+        used[0] = True
+        value = values.get(key, "")
+        if width:
+            if key not in ("season", "episode"):
+                raise ValueError("只有 season 和 episode 支持补零格式")
+            try:
+                width = int(width)
+                if not 1 <= width <= 20:
+                    raise ValueError("补零位数必须在 1 到 20 之间")
+                value = str(int(value)).zfill(width)
+            except (TypeError, ValueError):
+                value = ""
+        token = "\ue000%d\ue001" % len(variables)
+        variables.append((token, str(value or "")))
+        return token
+
+    rendered = re.sub(r"\{([a-z_]+)(?::0?(\d+))?\}", protect, template)
+    brace_check = rendered.replace("{{", "").replace("}}", "")
+    if "{" in brace_check or "}" in brace_check:
+        raise ValueError("命名模板含有无效的大括号或变量")
+    rendered = rendered.replace("{{", "{").replace("}}", "}")
+    for token, value in variables:
+        rendered = rendered.replace(token, value)
+    if not used[0]:
+        raise ValueError("命名模板至少需要一个变量")
+    rendered = re.sub(r"\s+", " ", rendered).strip()
+    rendered = re.sub(r"(?:\s+-){2,}", " -", rendered)
+    return _safe_media_name(rendered)
+
+
+def _norm_title(text):
+    text = str(text or "").casefold()
+    text = re.sub(r"[^\w\u3400-\u9fff]+", "", text, flags=re.UNICODE)
+    return text
+
+
+def _title_score(query, result, media_type, year_hint=""):
+    name_keys = ("title", "original_title") if media_type == "movie" else ("name", "original_name")
+    q = _norm_title(query)
+    ratios = [difflib.SequenceMatcher(None, q, _norm_title(result.get(k))).ratio()
+              for k in name_keys if result.get(k)]
+    ratios.extend(difflib.SequenceMatcher(None, q, _norm_title(alias)).ratio()
+                  for alias in (result.get("_aliases") or []) if alias)
+    score = max(ratios or [0.0])
+    date_key = "release_date" if media_type == "movie" else "first_air_date"
+    result_year = str(result.get(date_key) or "")[:4]
+    if year_hint and result_year:
+        score += 0.18 if year_hint == result_year else -0.08
+    popularity = float(result.get("popularity") or 0)
+    score += min(popularity / 10000.0, 0.04)
+    return score
+
+
+TMDB_FALLBACK_LANGUAGES = ("en-US", "zh-CN", "zh-TW", "ja-JP", "ko-KR", "es-ES")
+
+
+def _tmdb_search_multilingual(query, media_type, token, language, year_hint=""):
+    """首选语言结果不足时有限回退，避免单个文件长时间占住扫描请求。"""
+    languages = []
+    for value in (language,) + TMDB_FALLBACK_LANGUAGES:
+        if value and value not in languages:
+            languages.append(value)
+    # 六种语言串行查询会把一次识别拖到数分钟；保留首选语言和两个常用回退。
+    languages = languages[:3]
+    combined = {}
+    for index, lang in enumerate(languages):
+        params = {"query": query, "language": lang, "include_adult": "false"}
+        if year_hint:
+            params["year" if media_type == "movie" else "first_air_date_year"] = year_hint
+        data = _tmdb_get("search/" + media_type, token, params, timeout=8)
+        page = data.get("results") if isinstance(data.get("results"), list) else []
+        for entry in page[:10]:
+            tmdb_id = entry.get("id")
+            if not tmdb_id:
+                continue
+            title_key = "title" if media_type == "movie" else "name"
+            original_key = "original_title" if media_type == "movie" else "original_name"
+            localized = entry.get(title_key) or ""
+            original = entry.get(original_key) or ""
+            if tmdb_id not in combined:
+                combined[tmdb_id] = dict(entry)
+                combined[tmdb_id]["_aliases"] = []
+                combined[tmdb_id]["_alias_languages"] = {}
+            target = combined[tmdb_id]
+            for alias in (localized, original):
+                if alias and alias not in target["_aliases"]:
+                    target["_aliases"].append(alias)
+                    target["_alias_languages"][alias] = lang if alias == localized else "original"
+            # 始终优先使用用户所选语言的标题作为最终命名标题。
+            if index == 0:
+                target.update(entry)
+                target["_aliases"] = list(dict.fromkeys(target.get("_aliases") or []))
+                target["_alias_languages"] = dict(target.get("_alias_languages") or {})
+        # 首选语言已经精确命中时无需继续请求其它语言。
+        if index == 0 and page:
+            best = max((_title_score(query, x, media_type, year_hint) for x in combined.values()), default=0)
+            if best >= 0.92:
+                break
+    results = sorted(combined.values(), key=lambda item: _title_score(
+        query, item, media_type, year_hint), reverse=True)
+    # 仅查询最优候选的官方别名；逐个查前五名会额外产生五次串行网络请求。
+    current_best = _title_score(query, results[0], media_type, year_hint) if results else 0
+    if results and current_best < 0.92:
+        entry = results[0]
+        try:
+            alias_data = _tmdb_get("%s/%s/alternative_titles" %
+                                   (media_type, entry.get("id")), token, {}, timeout=8)
+            rows = alias_data.get("titles") if media_type == "movie" else alias_data.get("results")
+            for row in (rows or []):
+                alias = str((row or {}).get("title") or "").strip()
+                if alias and alias not in entry["_aliases"]:
+                    entry["_aliases"].append(alias)
+                    entry["_alias_languages"][alias] = str(
+                        (row or {}).get("iso_3166_1") or "alias")
+        except Exception:
+            pass
+        results.sort(key=lambda item: _title_score(query, item, media_type, year_hint), reverse=True)
+    for entry in results:
+        q = _norm_title(query)
+        ranked = sorted((entry.get("_aliases") or []), key=lambda alias:
+                        difflib.SequenceMatcher(None, q, _norm_title(alias)).ratio(), reverse=True)
+        entry["_matched_alias"] = ranked[0] if ranked else ""
+        entry["_matched_language"] = (entry.get("_alias_languages") or {}).get(
+            entry["_matched_alias"], "")
+    return results
+
+
+def _parse_tmdb_target(value, forced_type="auto"):
+    """返回 (类型, id, 搜索词)。支持 TMDB URL、纯数字 ID 或标题。"""
+    value = str(value or "").strip()
+    if not value:
+        return None, None, ""
+    match = re.search(r"(?:themoviedb\.org)/(movie|tv)/(\d+)", value, re.I)
+    if match:
+        return match.group(1).lower(), match.group(2), ""
+    if re.fullmatch(r"\d{1,10}", value):
+        return (forced_type if forced_type in ("movie", "tv") else None), value, ""
+    return None, None, value
+
+
+_RE_EPISODES = (
+    re.compile(r"(?i)\bS(\d+)[ ._-]*E(\d+)\b"),
+    re.compile(r"(?i)\b(\d+)x(\d+)\b"),
+    re.compile(r"(?i)\bSeason[ ._-]*(\d+)[ ._-]*(?:Episode|Ep|E)[ ._-]*(\d+)\b"),
+    re.compile(r"第\s*(\d+)\s*季.*?第\s*(\d+)\s*集"),
+)
+
+
+def parse_media_filename(filename, path="", default_season=1, allow_sequence=False):
+    """从发布名提取检索词、年份、季集；只使用文件名，不读取视频内容。"""
+    filename = os.path.basename(str(filename or ""))
+    stem, ext = os.path.splitext(filename)
+    episode_match = None
+    for pattern in _RE_EPISODES:
+        episode_match = pattern.search(stem)
+        if episode_match:
+            break
+    season = episode = None
+    episode_marker = bool(episode_match)
+    if episode_match:
+        season, episode = int(episode_match.group(1)), int(episode_match.group(2))
+    else:
+        eonly = re.search(r"(?i)(?:^|[ ._\-\[])E(?:P)?[ ._\-]*(\d+)(?:\D|$)", stem)
+        if eonly:
+            episode = int(eonly.group(1))
+            episode_marker = True
+        elif allow_sequence:
+            # 只接受独立的尾部整数。AAC 2.0、DDP 5.1 等小数声道，以及
+            # H264/H265、1080p/2160p 都不能被当成集数。
+            bare = re.search(r"(?<![\d.])(\d{1,4})(?![\d.])(?:\s*)$", stem)
+            if bare:
+                candidate = int(bare.group(1))
+                if candidate > 0 and not re.search(
+                        r"(?i)(?:aac|ddp?|ac3|eac3|dts|truehd|atmos|h\.?26[45]|x26[45]|"
+                        r"1080p|2160p|720p|480p)\s*[._ -]*%s$" % re.escape(bare.group(1)), stem):
+                    episode = candidate
+        if episode is not None:
+            pseason = re.search(r"(?i)(?:Season|S|第)\s*0*(\d{1,2})(?:\s*季)?", str(path or ""))
+            season = int(pseason.group(1)) if pseason else int(default_season or 1)
+    year_match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", stem)
+    year = year_match.group(1) if year_match else ""
+    query = stem
+    if episode_match:
+        query = query[:episode_match.start()]
+    query = re.sub(r"[\[\(\{].*?[\]\)\}]", " ", query)
+    query = re.sub(r"(?i)\b(?:19|20)\d{2}\b", " ", query)
+    query = re.sub(
+        r"(?i)\b(?:2160p|1080p|1080i|720p|480p|4k|uhd|bluray|blu-ray|web[- .]?dl|webrip|"
+        r"hdtv|dvdrip|remux|x26[45]|h\.?26[45]|hevc|avc|aac|dts|ddp?\d(?:\.\d)?|hdr10?|dv)\b.*$",
+        " ", query)
+    query = re.sub(r"[._+\-]+", " ", query)
+    query = re.sub(r"\s+", " ", query).strip()
+    return {"name": filename, "stem": stem, "ext": ext, "query": query,
+            "year": year, "season": season, "episode": episode,
+            "episode_marker": episode_marker}
+
+
+def _unmarked_episode_hint(parsed, path="", default_season=1, sibling_episode_context=False):
+    """返回疑似但未明确标注的季集线索；仅供人工确认，不作为自动整理依据。"""
+    if parsed.get("episode_marker"):
+        return None
+    path_text = str(path or "")
+    season_match = re.search(
+        r"(?i)(?:^|[/\\ ._-])(?:season|s|第)\s*0*(\d{1,2})(?:\s*季)?(?:$|[/\\ ._-])",
+        path_text)
+    season = int(season_match.group(1)) if season_match else parsed.get("season")
+    stem = str(parsed.get("stem") or "")
+    tail = re.search(r"(?:^|\D)(\d{1,3})$", stem)
+    candidate_episode = None
+    if tail:
+        candidate = int(tail.group(1))
+        # 四位年份不作为集数候选；超出合理范围的数字也不猜测。
+        if candidate > 0:
+            candidate_episode = candidate
+    if season is not None:
+        return {"season": season, "episode": candidate_episode,
+                "reason": ("路径中包含第 %d 季，但文件名没有明确集数" % season)}
+    if sibling_episode_context:
+        try:
+            fallback_season = min(max(int(default_season or 1), 0), 99)
+        except (TypeError, ValueError):
+            fallback_season = 1
+        return {"season": fallback_season, "episode": candidate_episode,
+                "reason": "同目录有明确季集编号的剧集文件，但当前文件缺少明确集数"}
+    if candidate_episode is not None:
+        try:
+            fallback_season = min(max(int(default_season or 1), 0), 99)
+        except (TypeError, ValueError):
+            fallback_season = 1
+        return {"season": fallback_season, "episode": candidate_episode,
+                "reason": ("文件名末尾数字 %d 可能是集数，也可能属于片名" % candidate_episode)}
+    return None
+
+
+def _series_title_hint(path=""):
+    """从来源路径给纠错弹窗提供剧名搜索提示，不直接用于自动匹配。"""
+    parts = [part.strip() for part in re.split(r"[/\\]+", str(path or "")) if part.strip()]
+    if parts and re.fullmatch(
+            r"(?i)(?:season|s)\s*0*\d{1,2}|第\s*0*\d{1,2}\s*季", parts[-1]):
+        parts.pop()
+    if not parts:
+        return ""
+    candidate = re.sub(r"\s*\[?tmdbid-\d+\]?\s*$", "", parts[-1], flags=re.I).strip()
+    if re.fullmatch(r"(?i)(?:待整理|未整理|影视|视频|电视剧|剧集|tv|series|anime)", candidate):
+        return ""
+    return candidate[:100]
+
+
+def _tmdb_pick(query, media_type, token, language, year_hint="", cache=None):
+    cache = cache if cache is not None else {}
+    key = (media_type, query.casefold(), year_hint, language)
+    if key not in cache:
+        results = _tmdb_search_multilingual(query, media_type, token, language, year_hint)
+        cache[key] = results
+    results = cache[key]
+    if not results:
+        return None, [], 0.0
+    top = results[0]
+    candidates = []
+    for item in results[:3]:
+        date_key = "release_date" if media_type == "movie" else "first_air_date"
+        title_key = "title" if media_type == "movie" else "name"
+        candidates.append({"id": item.get("id"), "title": item.get(title_key) or "",
+                           "year": str(item.get(date_key) or "")[:4],
+                           "matched_alias": item.get("_matched_alias") or "",
+                           "matched_language": item.get("_matched_language") or "",
+                           "aliases": (item.get("_aliases") or [])[:8]})
+    return top, candidates, _title_score(query, top, media_type, year_hint)
+
+
+def _rule_pattern_matches(pattern, text):
+    """关键词（| 分隔，大小写不敏感）或 /正则/ 匹配文件名（不含扩展名）。"""
+    pattern = str(pattern or "").strip()
+    if not pattern:
+        return False
+    if len(pattern) >= 2 and pattern.startswith("/") and pattern.endswith("/"):
+        try:
+            return bool(re.search(pattern[1:-1], text, re.I))
+        except re.error:
+            return False
+    for keyword in pattern.split("|"):
+        keyword = keyword.strip()
+        if keyword and keyword.casefold() in text.casefold():
+            return True
+    return False
+
+
+def _match_rule_dir(rules, name):
+    """按规则顺序匹配文件名，命中第一条启用规则即返回其目标目录。"""
+    if not isinstance(rules, list):
+        return None
+    stem = os.path.splitext(os.path.basename(str(name or "")))[0]
+    for rule in rules:
+        if not isinstance(rule, dict) or rule.get("enabled") is False:
+            continue
+        target = rule.get("dir") or {}
+        cid = str(target.get("cid") or "")
+        if not re.fullmatch(r"\d{1,20}", cid):
+            continue
+        matched = False
+        keywords = rule.get("keywords")
+        # v28 起规则优先使用关键词数组（任一命中即匹配）；兼容 v27 的 pattern 字符串。
+        if isinstance(keywords, list) and any(str(k or "").strip() for k in keywords):
+            for keyword in keywords:
+                keyword = str(keyword or "").strip()
+                if keyword and keyword.casefold() in stem.casefold():
+                    matched = True
+                    break
+        else:
+            matched = _rule_pattern_matches(rule.get("pattern"), stem)
+        if matched:
+            return {"cid": cid, "path": str(target.get("path") or ""),
+                    "name": str(rule.get("name") or rule.get("pattern") or
+                                "|".join(str(k) for k in (keywords or [])))}
+    return None
+
+
+def _is_jp_anime(selected, token, language, cache):
+    """TMDB 电视剧条目只要含动画类型(16)即归入动漫；失败时保持电视剧。"""
+    tmdb_id = (selected or {}).get("id")
+    if not tmdb_id:
+        return False
+    key = str(tmdb_id)
+    try:
+        if key not in cache:
+            cache[key] = _tmdb_get("tv/%s" % tmdb_id, token, {"language": language})
+        detail = cache[key]
+        genre_ids = detail.get("genre_ids")
+        if genre_ids is None:
+            genre_ids = [g.get("id") for g in detail.get("genres") or []
+                         if isinstance(g, dict)]
+        return 16 in genre_ids
+    except Exception:
+        return False
+
+
+def _resolve_tmdb_id_media_type(tmdb_id, query, year_hint, original, path,
+                                token, language, detail_cache):
+    """无类型的{tmdb-ID}同时核对movie/tv，以标题、年份和明确关键词决定归属。"""
+    candidates = []
+    for kind in ("movie", "tv"):
+        key = (kind, str(tmdb_id), language)
+        try:
+            if key not in detail_cache:
+                detail_cache[key] = _tmdb_get(
+                    "%s/%s" % (kind, tmdb_id), token, {"language": language})
+            detail = detail_cache[key]
+        except Exception:
+            continue
+        score = _title_score(query, detail, kind, year_hint)
+        date_key = "release_date" if kind == "movie" else "first_air_date"
+        found_year = str(detail.get(date_key) or "")[:4]
+        if year_hint and found_year == str(year_hint):
+            score += 0.2
+        candidates.append((score, kind, detail))
+    if not candidates:
+        return None
+    text = "%s %s" % (str(original or ""), str(path or ""))
+    movie_hint = bool(re.search(r"(?i)剧场版|电影|movie|\bfilm\b|theatrical", text))
+    series_hint = bool(re.search(
+        r"(?i)(?:^|[/\\ ._-])(?:season|s)\s*0*\d{1,2}|S\d{1,2}E\d{1,4}|\d{1,2}x\d{1,4}",
+        text))
+    adjusted = []
+    for score, kind, detail in candidates:
+        if movie_hint and kind == "movie":
+            score += 0.5
+        if series_hint and kind == "tv":
+            score += 0.5
+        adjusted.append((score, kind, detail))
+    adjusted.sort(key=lambda row: row[0], reverse=True)
+    if len(adjusted) > 1 and abs(adjusted[0][0] - adjusted[1][0]) < 0.08:
+        return None
+    return {"media_type": adjusted[0][1], "detail": adjusted[0][2]}
+
+
+def build_tmdb_proposals(params):
+    token = str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip()
+    language = str(params.get("language") or "zh-CN").strip()
+    if not re.fullmatch(r"[a-z]{2}(?:-[A-Z]{2})?", language):
+        raise ValueError("无效的 TMDB 语言代码")
+    media_mode = str(params.get("media_type") or "auto")
+    if media_mode not in ("auto", "movie", "tv", "anime"):
+        raise ValueError("媒体类型仅允许 auto/movie/tv/anime")
+    rules = params.get("rules") or []
+    try:
+        default_season = min(max(int(params.get("default_season") or 1), 0), 99)
+    except (TypeError, ValueError):
+        raise ValueError("默认季数必须为整数")
+    files = params.get("files") or []
+    if not isinstance(files, list) or not files:
+        raise ValueError("没有可识别的视频文件")
+    if len(files) > 500:
+        raise ValueError("单次最多识别 500 个视频，请缩小目录范围")
+    target_type, target_id, target_query = _parse_tmdb_target(params.get("tmdb_target"), media_mode)
+    if target_id and not target_type and media_mode == "anime":
+        target_type = "tv"  # 动漫库基于 TMDB 电视剧条目
+    if target_id and not target_type:
+        raise ValueError("使用纯数字 TMDB ID 时，请先选择电影或电视剧")
+    movie_template = str(params.get("movie_template") or DEFAULT_MOVIE_TEMPLATE)
+    tv_template = str(params.get("tv_template") or DEFAULT_TV_TEMPLATE)
+    # 在发出 TMDB 请求前先验证模板语法，避免识别完成后才发现配置错误。
+    _render_name_template(movie_template, {
+        "title": "片名", "original_title": "Original", "year": "2024", "tmdb_id": "1",
+        "season": 1, "episode": 1, "episode_title": "集名", "original": "原文件名",
+    })
+    _render_name_template(tv_template, {
+        "title": "剧名", "original_title": "Original", "year": "2024", "tmdb_id": "1",
+        "season": 1, "episode": 1, "episode_title": "集名", "original": "原文件名",
+    })
+
+    search_cache, detail_cache, season_cache, anime_cache = {}, {}, {}, {}
+    folder_rule_cache = {}
+    # 同一来源目录中若已有明确季集编号，未编号的视频很可能是该剧的特典/漏标集，
+    # 将其作为待确认项，避免自动归到电影库。
+    episode_context_dirs = set()
+    for candidate in files:
+        candidate = candidate or {}
+        candidate_name = str(candidate.get("name") or "")
+        candidate_path = str(candidate.get("path") or "")
+        candidate_parsed = parse_media_filename(candidate_name, candidate_path,
+                                                default_season, allow_sequence=False)
+        if candidate_parsed.get("episode_marker"):
+            episode_context_dirs.add((str(candidate.get("source_cid") or ""),
+                                      candidate_path.casefold()))
+    proposals = []
+    for index, item in enumerate(files):
+        fid = str((item or {}).get("fid") or "").strip()
+        original = str((item or {}).get("name") or "")
+        path = str((item or {}).get("path") or "")
+        _preview_job_update(done=index, total=len(files), current=original[:200],
+                            stage="tmdb")
+        inherited_tmdb_id = _extract_tmdb_id(path)
+        folder_key = _series_mapping_path(path)
+        if folder_key not in folder_rule_cache:
+            folder_rule_cache[folder_key] = (_folder_correction_get(path)
+                                             if media_mode != "movie" else None)
+        folder_mapping = folder_rule_cache.get(folder_key)
+        preliminary = parse_media_filename(original, path, default_season, allow_sequence=False)
+        remembered = _correction_get_any(preliminary.get("query"))
+        inherited_identity = None
+        if inherited_tmdb_id and not target_type and not folder_mapping:
+            if remembered and str(remembered.get("tmdb_id")) == str(inherited_tmdb_id):
+                inherited_identity = remembered
+            else:
+                inherited_identity = _resolve_tmdb_id_media_type(
+                    inherited_tmdb_id, preliminary.get("query") or "",
+                    preliminary.get("year") or "", original, path,
+                    token, language, detail_cache)
+                if inherited_identity:
+                    _correction_save(preliminary.get("query"),
+                                     inherited_identity.get("media_type"), inherited_tmdb_id)
+        item_target_type = (target_type or (inherited_identity or {}).get("media_type") or
+                            (folder_mapping or {}).get("media_type") or
+                            ((remembered or {}).get("media_type") if not inherited_tmdb_id else None))
+        item_target_id = (target_id or inherited_tmdb_id or
+                          (folder_mapping or {}).get("tmdb_id") or
+                          ((remembered or {}).get("tmdb_id") if not inherited_tmdb_id else None))
+        if not re.fullmatch(r"\d{1,20}", fid) or not original:
+            continue
+        named_compliant = (_already_tmdb_named(original) or
+                           _matches_name_template(original, movie_template) or
+                           _matches_name_template(original, tv_template))
+        extracted_named_id = _extract_tmdb_id(original)
+        classify_named_no_id = bool(params.get("classify_named") and named_compliant
+                                    and not extracted_named_id and not item_target_id)
+        # 已符合命名但用户指定了 TMDB 目标时，仍走正常匹配流程（手动纠错）。
+        # 开启分类移动时，无 ID 的已规范项继续识别，但最终只移动、不修改文件名。
+        if (params.get("skip_named", True) and named_compliant and not item_target_id
+                and not classify_named_no_id):
+            parsed_named = parse_media_filename(original, path, default_season,
+                                                allow_sequence=True)
+            named_id = extracted_named_id or inherited_tmdb_id
+            if not named_id:
+                # 无 tmdbid 标记（如无 ID 的自定义模板）：保留原跳过行为。
+                proposals.append({
+                    "fid": fid, "path": path, "original": original, "new_name": original,
+                    "media_type": "", "tmdb_id": None, "matched_title": "", "year": "",
+                    "season": None, "episode": None, "episode_title": "", "confidence": 1,
+                    "low_confidence": False, "candidates": [], "status": "skipped",
+                    "source_cid": str((item or {}).get("source_cid") or ""),
+                    "error": "已符合命名模板但缺少 TMDB ID 标记，本次跳过",
+                })
+                continue
+            # 有 tmdbid：直查详情确定类型/标题/年份，使该项可勾选参与分类移动。
+            try:
+                named_type = media_mode if media_mode in ("movie", "tv") else (
+                    "tv" if parsed_named["season"] is not None and
+                    parsed_named["episode"] is not None else "movie")
+                detail_key = (named_type, named_id, language)
+                if detail_key not in detail_cache:
+                    detail_cache[detail_key] = _tmdb_get(
+                        "%s/%s" % (named_type, named_id), token, {"language": language})
+                detail = detail_cache[detail_key]
+                if named_type == "movie":
+                    named_title = detail.get("title") or detail.get("original_title") or ""
+                    named_year = str(detail.get("release_date") or "")[:4]
+                    episode_title = ""
+                else:
+                    named_title = detail.get("name") or detail.get("original_name") or ""
+                    named_year = str(detail.get("first_air_date") or "")[:4]
+                    episode_title = ""
+                    if parsed_named["season"] is not None and parsed_named["episode"] is not None:
+                        season_key = (named_id, parsed_named["season"], language)
+                        if season_key not in season_cache:
+                            season_cache[season_key] = _tmdb_get(
+                                "tv/%s/season/%d" % (named_id, parsed_named["season"]),
+                                token, {"language": language})
+                        episode_map = {int(ep.get("episode_number")): ep
+                                       for ep in season_cache[season_key].get("episodes", [])
+                                       if ep.get("episode_number") is not None}
+                        ep = episode_map.get(parsed_named["episode"])
+                        episode_title = (ep or {}).get("name") or ""
+                    if media_mode == "anime" or _is_jp_anime(detail, token, language, anime_cache):
+                        named_type = "anime"
+                # 生成按 TMDB 信息纠正后的建议名，并比对文件名中的年份/标题。
+                suggested_name = _render_name_template(
+                    tv_template if named_type in ("tv", "anime") else movie_template, {
+                        "title": named_title, "original_title": named_title,
+                        "year": named_year, "tmdb_id": detail.get("id"),
+                        "season": parsed_named["season"], "episode": parsed_named["episode"],
+                        "episode_title": episode_title, "original": parsed_named["stem"],
+                    }) + parsed_named["ext"]
+                warnings = []
+                if parsed_named["year"] and named_year and parsed_named["year"] != named_year:
+                    warnings.append("文件名年份 %s 与 TMDB 年份 %s 不一致" %
+                                    (parsed_named["year"], named_year))
+                # 父目录继承的 TMDB ID 已经明确了媒体归属。剧集文件名可能包含
+                # 集标题或较长的发布标题，不能再拿它与剧名做相似度拦截；否则
+                # 规范命名的文件会被错误标为 warning，导致分类移动不执行。
+                if extracted_named_id and parsed_named["query"] and named_title:
+                    ratio = difflib.SequenceMatcher(
+                        None, _norm_title(parsed_named["query"]),
+                        _norm_title(named_title)).ratio()
+                    if ratio < 0.6:
+                        warnings.append("文件名标题与 TMDB ID %s 对应的《%s》不符，可能标错 ID"
+                                        % (named_id, named_title))
+                warning = "；".join(warnings)
+                proposal = {
+                    "fid": fid, "path": path, "original": original, "new_name": original,
+                    "media_type": named_type, "tmdb_id": detail.get("id"),
+                    "matched_title": named_title,
+                    "poster_path": detail.get("poster_path") or "",
+                    "original_title": (detail.get("original_title") if named_type == "movie"
+                                       else detail.get("original_name")) or named_title,
+                    "year": named_year,
+                    "file_year": parsed_named["year"],
+                    "season": parsed_named["season"], "episode": parsed_named["episode"],
+                    "episode_title": episode_title, "confidence": 1,
+                    "low_confidence": False, "candidates": [], "status": "named",
+                    "named": True, "suggested_name": suggested_name,
+                    "trusted_target": True,
+                    "warning": warning, "error": "",
+                    "source_cid": str((item or {}).get("source_cid") or ""),
+                }
+                rule_dir = _match_rule_dir(rules, original)
+                if rule_dir:
+                    proposal["rule_dir"] = rule_dir
+                proposals.append(proposal)
+            except Exception as exc:
+                message = str(exc)
+                if not isinstance(exc, ValueError):
+                    message = "TMDB 请求失败：" + type(exc).__name__
+                _record_diagnostic("warning", "tmdb_item", "单个媒体识别失败",
+                                   {"fid": fid, "reason": message[:160]})
+                proposals.append({
+                    "fid": fid, "path": path, "original": original, "new_name": original,
+                    "media_type": "", "tmdb_id": named_id, "matched_title": "",
+                    "year": "", "season": parsed_named["season"],
+                    "episode": parsed_named["episode"], "episode_title": "",
+                    "confidence": 0, "low_confidence": True, "candidates": [],
+                    "status": "error", "named": True,
+                    "source_cid": str((item or {}).get("source_cid") or ""),
+                    "error": ("已规范命名的 TMDB ID 直查失败：" + message)[:180],
+                })
+            continue
+        mapped_season = (folder_mapping or {}).get("season")
+        item_default_season = mapped_season if mapped_season is not None else default_season
+        parsed = parse_media_filename(
+            original, path, item_default_season,
+            allow_sequence=(item_target_type in ("tv", "anime") or
+                            (not item_target_type and media_mode in ("tv", "anime"))))
+        # 手动纠错可强制指定季/集，覆盖文件名解析结果（含文件名缺季集的情形）。
+        force_season = (item or {}).get("force_season")
+        force_episode = (item or {}).get("force_episode")
+        if force_season is not None or force_episode is not None:
+            try:
+                f_season = int(force_season)
+                f_episode = int(force_episode)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= f_season <= 100) or not (0 <= f_episode <= 9999):
+                continue
+            parsed["season"], parsed["episode"] = f_season, f_episode
+        if parsed["ext"].lower() not in VIDEO_EXTS:
+            continue
+        sibling_episode_context = ((str((item or {}).get("source_cid") or ""), path.casefold())
+                                   in episode_context_dirs)
+        episode_hint = _unmarked_episode_hint(parsed, path, item_default_season,
+                                              sibling_episode_context)
+        selected_series_type = (item_target_type in ("tv", "anime") or
+                                (not item_target_type and media_mode in ("tv", "anime")) or
+                                (inherited_tmdb_id and bool(re.search(
+                                    r"(?i)(?:^|[/\\ ._-])(?:season|s|第)\s*0*\d{1,2}(?:\s*季)?(?:$|[/\\ ._-])",
+                                    path))))
+        # 尾部数字、Season 目录和显式选择的电视剧类型都只能提供候选信息。
+        # 没有 SxxEyy / 1x02 / E02 等明确标识时先交给人工确认，避免误当电影移动。
+        trusted_folder_sequence = bool(folder_mapping and
+                                       folder_mapping.get("media_type") == "tv" and
+                                       parsed.get("episode") is not None)
+        explicit_movie_hint = bool(re.search(
+            r"(?i)剧场版|电影|movie|\bfilm\b|theatrical", original))
+        should_confirm_episode = bool(item_target_type != "movie" and not explicit_movie_hint and
+                                      not trusted_folder_sequence and (
+            (episode_hint and (media_mode == "auto" or selected_series_type)) or
+            (selected_series_type and not parsed.get("episode_marker"))))
+        if should_confirm_episode:
+            if not episode_hint:
+                episode_hint = {
+                    "season": parsed.get("season") if parsed.get("season") is not None else item_default_season,
+                    "episode": None,
+                    "reason": "已选择电视剧类型，但文件名没有明确的季集编号",
+                }
+            season_candidate = episode_hint.get("season")
+            if season_candidate is None:
+                season_candidate = default_season
+            try:
+                season_candidate = min(max(int(season_candidate), 0), 99)
+            except (TypeError, ValueError):
+                season_candidate = 1
+            episode_candidate = episode_hint.get("episode")
+            reason = ((episode_hint.get("reason") or "缺少明确季集编号") +
+                      "；为避免误判，已暂停此文件，确认剧名、季和集后再重试")
+            _record_diagnostic(
+                "warning", "episode_metadata", "疑似剧集缺少明确季集编号，已转入待确认",
+                {"fid": fid, "path": path[:240], "filename": original[:180],
+                 "candidate_season": season_candidate,
+                 "candidate_episode": episode_candidate, "reason": reason[:240]})
+            proposals.append({
+                "fid": fid, "path": path, "original": original, "new_name": "",
+                "media_type": "anime" if media_mode == "anime" else "tv",
+                "tmdb_id": None, "matched_title": "", "original_title": "",
+                "year": "", "file_year": parsed.get("year") or "",
+                "season": season_candidate, "episode": episode_candidate,
+                "series_title_hint": _series_title_hint(path),
+                "episode_title": "", "confidence": 0, "low_confidence": True,
+                "candidates": [], "status": "error", "named": False,
+                "warning": reason, "error": reason,
+                "source_cid": str((item or {}).get("source_cid") or ""),
+            })
+            continue
+        if inherited_tmdb_id and not item_target_type:
+            item_target_type = ("tv" if parsed["season"] is not None and
+                                parsed["episode"] is not None else "movie")
+        media_type = item_target_type or ("tv" if media_mode == "anime" else media_mode)
+        if media_type == "auto":
+            media_type = "tv" if parsed["season"] is not None and parsed["episode"] is not None else "movie"
+        query = target_query or parsed["query"]
+        effective_target_id = item_target_id or _correction_get(query, media_type)
+        if target_id and query:
+            _correction_save(query, media_type, target_id)
+        selected, candidates, confidence = None, [], 1.0 if effective_target_id else 0.0
+        try:
+            if effective_target_id:
+                detail_key = (media_type, effective_target_id, language)
+                if detail_key not in detail_cache:
+                    detail_cache[detail_key] = _tmdb_get(
+                        "%s/%s" % (media_type, effective_target_id), token, {"language": language})
+                selected = detail_cache[detail_key]
+            else:
+                if not query:
+                    raise ValueError("无法从文件名提取片名，请填写 TMDB 链接或搜索标题")
+                selected, candidates, confidence = _tmdb_pick(
+                    query, media_type, token, language, parsed["year"], search_cache)
+                if not selected:
+                    raise ValueError("TMDB 未找到匹配结果")
+
+            if media_type == "tv" and media_mode == "anime":
+                media_type = "anime"  # 用户强制指定为动漫
+            elif media_type == "tv" and media_mode in ("auto", "tv"):
+                if _is_jp_anime(selected, token, language, anime_cache):
+                    media_type = "anime"
+            if media_type == "movie":
+                title = selected.get("title") or selected.get("original_title") or query
+                year = str(selected.get("release_date") or "")[:4] or parsed["year"]
+                original_title = selected.get("original_title") or title
+                matched_title = title
+                episode_title = ""
+            else:
+                if parsed["season"] is None or parsed["episode"] is None:
+                    raise ValueError("未识别到集数；文件名请包含 S01E01、1x01、E01 或末尾数字")
+                show_title = selected.get("name") or selected.get("original_name") or query
+                show_year = str(selected.get("first_air_date") or "")[:4]
+                season_key = (str(selected.get("id")), parsed["season"], language)
+                if season_key not in season_cache:
+                    season_cache[season_key] = _tmdb_get(
+                        "tv/%s/season/%d" % (selected.get("id"), parsed["season"]),
+                        token, {"language": language})
+                episode_map = {int(ep.get("episode_number")): ep
+                               for ep in season_cache[season_key].get("episodes", [])
+                               if ep.get("episode_number") is not None}
+                ep = episode_map.get(parsed["episode"])
+                if not ep:
+                    # 缓存的季数据可能是连载期间的旧版本：缺集时绕过缓存强制重拉一次
+                    fresh = _tmdb_get(
+                        "tv/%s/season/%d" % (selected.get("id"), parsed["season"]),
+                        token, {"language": language}, refresh=True)
+                    season_cache[season_key] = fresh
+                    episode_map = {int(e.get("episode_number")): e
+                                   for e in fresh.get("episodes", [])
+                                   if e.get("episode_number") is not None}
+                    ep = episode_map.get(parsed["episode"])
+                if not ep:
+                    raise ValueError("TMDB 中没有 S%02dE%02d" % (parsed["season"], parsed["episode"]))
+                episode_title = ep.get("name") or ""
+                title = show_title
+                year = show_year
+                original_title = selected.get("original_name") or show_title
+                matched_title = show_title
+            template_values = {
+                "title": title, "original_title": original_title, "year": year,
+                "tmdb_id": selected.get("id"), "season": parsed["season"],
+                "episode": parsed["episode"], "episode_title": episode_title,
+                "original": parsed["stem"],
+            }
+            new_name = _render_name_template(
+                tv_template if media_type in ("tv", "anime") else movie_template, template_values) + parsed["ext"]
+            suggested_name = new_name
+            if classify_named_no_id:
+                new_name = original
+            low_confidence = (not effective_target_id and confidence < 0.56)
+            proposal = {
+                "fid": fid, "path": path, "original": original, "new_name": new_name,
+                "media_type": media_type, "tmdb_id": selected.get("id"),
+                "matched_title": matched_title, "original_title": original_title,
+                "poster_path": selected.get("poster_path") or "",
+                "matched_alias": selected.get("_matched_alias") or "",
+                "matched_language": selected.get("_matched_language") or "",
+                "aliases": (selected.get("_aliases") or [])[:12],
+                "year": str(selected.get("release_date") or selected.get("first_air_date") or "")[:4],
+                "season": parsed["season"], "episode": parsed["episode"],
+                "episode_title": episode_title, "confidence": round(min(confidence, 1.0), 3),
+                "low_confidence": low_confidence, "candidates": candidates,
+                "status": "named" if classify_named_no_id else
+                          ("ready" if new_name != original else "unchanged"),
+                "named": classify_named_no_id,
+                "suggested_name": suggested_name if classify_named_no_id else "", "error": "",
+                "source_cid": str((item or {}).get("source_cid") or ""),
+            }
+            rule_dir = _match_rule_dir(rules, original)
+            if rule_dir:
+                proposal["rule_dir"] = rule_dir
+            if target_id and target_type == "tv":
+                _folder_correction_save(path, "tv", target_id, parsed.get("season"))
+            proposals.append(proposal)
+        except Exception as exc:
+            message = str(exc)
+            if not isinstance(exc, ValueError):
+                message = "TMDB 请求失败：" + type(exc).__name__
+            _record_diagnostic("warning", "tmdb_item", "单个媒体识别失败",
+                               {"fid": fid, "reason": message[:160]})
+            proposals.append({
+                "fid": fid, "path": path, "original": original, "new_name": "",
+                "media_type": media_type, "tmdb_id": None, "matched_title": "",
+                "year": "", "season": parsed["season"], "episode": parsed["episode"],
+                "episode_title": "", "confidence": 0, "low_confidence": True,
+                "candidates": [], "status": "error", "error": message[:180],
+                "source_cid": str((item or {}).get("source_cid") or ""),
+            })
+    # 同一目录内的同名目标会互相覆盖/冲突，必须在预览阶段阻止批量提交。
+    target_groups = {}
+    for proposal in proposals:
+        if proposal["status"] == "ready":
+            key = (proposal["path"].casefold(), proposal["new_name"].casefold())
+            target_groups.setdefault(key, []).append(proposal)
+    for same_target in target_groups.values():
+        if len(same_target) > 1:
+            for proposal in same_target:
+                proposal["status"] = "error"
+                proposal["error"] = "同一目录有多个视频将变成同名文件，请分别处理或手动修改"
+                proposal["low_confidence"] = True
+    source_by_fid = {str((x or {}).get("fid") or ""): x for x in files if isinstance(x, dict)}
+    for proposal in proposals:
+        source = source_by_fid.get(str(proposal.get("fid") or ""), {})
+        proposal["size"] = int(source.get("size") or source.get("s") or 0)
+        proposal["sha"] = str(source.get("sha") or source.get("sha1") or "").upper()
+    return {"state": 1, "items": proposals, "total": len(proposals),
+            "ready": sum(1 for p in proposals if p["status"] == "ready")}
+
+
+def _is_transient_network_error(exc):
+    text = str(exc or "").casefold()
+    return any(marker in text for marker in (
+        "eof occurred", "timed out", "timeout", "connection reset",
+        "remote end closed", "temporarily unavailable", "network is unreachable",
+        "connection aborted", "connection refused", "ssl"))
+
+
+# 握手卡死时，首次尝试用较短超时快速失败再重试；最后一次仍用完整超时，
+# 避免真正的大目录分页被误杀。
+ATTEMPT_TIMEOUT_STEPS = (15, 20)
+SLOW_REQUEST_SECONDS = 3.0  # 单个 115 请求超过该耗时会写入诊断日志
+
+
+def _attempt_timeout(timeout, attempt, retries):
+    """阶梯超时：先短后长，最后一次用完整上限。
+
+    握手卡死时前几次快速失败重试；真正的慢响应（大目录分页）第二次就有
+    20 秒，最后一次仍是完整超时；遇到握手卡死可以更快转入下一次请求。
+    """
+    timeout = int(timeout)
+    if retries and attempt < retries and attempt < len(ATTEMPT_TIMEOUT_STEPS):
+        return min(timeout, ATTEMPT_TIMEOUT_STEPS[attempt])
+    return timeout
+
+
+def _115_raw_with_retry(url, cookie, timeout=60, stage="115 请求", retries=2):
+    """读取115原始响应；目录列表等透传接口遇到瞬时断线时由后端重试。"""
+    retries = max(0, min(int(retries), 3))
+    for attempt in range(retries + 1):
+        try:
+            return fetch(url, timeout=_attempt_timeout(timeout, attempt, retries),
+                         cookie=cookie, extra_headers=WEB_UA)
+        except Exception as exc:
+            if attempt >= retries or not _is_transient_network_error(exc):
+                if _is_transient_network_error(exc):
+                    raise ValueError("%s：网络连接连续中断%d次，请检查网络后重试" %
+                                     (stage, attempt + 1))
+                raise ValueError("%s：%s" % (stage, type(exc).__name__))
+            delay = (1.5, 3.0, 6.0)[attempt]
+            _record_diagnostic("warning", "115-network", "%s连接中断，%s秒后重试" %
+                               (stage, delay), {"attempt": attempt + 1})
+            if SERVER_STOPPING.wait(delay):
+                raise RuntimeError("backend stopping")
+
+
+def _115_json(url, cookie, form=None, timeout=60, stage="115 请求", retries=None):
+    """读取115 JSON；GET类请求遇到瞬时网络故障自动重试，写操作由上层核对状态后重试。"""
+    data = urlencode(form).encode("utf-8") if form is not None else None
+    retries = (2 if form is None else 0) if retries is None else max(0, min(int(retries), 3))
+    scan_job_id = getattr(SCAN_JOB_CONTEXT, "job_id", "")
+    for attempt in range(retries + 1):
+        if scan_job_id:
+            with SCAN_JOB_LOCK:
+                job = SCAN_JOBS.get(scan_job_id)
+                if job:
+                    job.update({
+                        "request_attempt": attempt + 1,
+                        "request_total_attempts": retries + 1,
+                        "request_timeout": timeout,
+                        "request_started_at": time.time(),
+                        "request_path": getattr(SCAN_JOB_CONTEXT, "path", ""),
+                        "request_cid": getattr(SCAN_JOB_CONTEXT, "cid", ""),
+                        "scan_detail": "%s（目录 ID %s）：115 请求第 %d/%d 次，单次等待上限 %d 秒" %
+                            (getattr(SCAN_JOB_CONTEXT, "path", "") or stage,
+                             getattr(SCAN_JOB_CONTEXT, "cid", ""), attempt + 1, retries + 1,
+                             _attempt_timeout(timeout, attempt, retries)),
+                        "updated_at": time.time()})
+        _req_started = time.monotonic()
+        try:
+            body, _ = fetch(url, data, timeout=_attempt_timeout(timeout, attempt, retries), cookie=cookie, extra_headers=WEB_UA)
+            _req_elapsed = time.monotonic() - _req_started
+            if _req_elapsed >= SLOW_REQUEST_SECONDS:
+                _record_diagnostic("info", "115-slow", "115 请求较慢：%s" % stage,
+                                   {"seconds": round(_req_elapsed, 1), "attempt": attempt + 1})
+            result = json.loads(body.decode("utf-8"))
+            if not isinstance(result, dict) or not result.get("state"):
+                result = result if isinstance(result, dict) else {}
+                message = next((result.get(key) for key in
+                                ("message", "error_msg", "msg", "error", "errno")
+                                if result.get(key) not in (None, "")), "115 返回失败")
+                code = next((result.get(key) for key in ("code", "errNo", "errno")
+                             if result.get(key) not in (None, "", 0, "0")), None)
+                if code is not None and str(code) not in str(message):
+                    message = "%s（错误码 %s）" % (message, code)
+                raise ValueError(str(message)[:180])
+            return result
+        except Exception as exc:
+            reason = _scrub_diagnostic_text(str(exc), 180) or type(exc).__name__
+            if attempt >= retries or not _is_transient_network_error(exc):
+                failure = "%s失败：%s" % (stage, reason)
+                if scan_job_id:
+                    _scan_job_network_update(
+                        detail="目录读取最终失败：%s（%s）" % (stage, reason),
+                        event="目录读取最终失败：%s；原因：%s" % (stage, reason), level="error")
+                    _record_diagnostic("error", "115-network", failure,
+                        {"cid": getattr(SCAN_JOB_CONTEXT, "cid", ""),
+                         "path": getattr(SCAN_JOB_CONTEXT, "path", ""),
+                         "attempt": attempt + 1, "timeout_seconds": timeout})
+                raise ValueError(failure[:240])
+            delay = (1.5, 3.0, 6.0)[attempt]
+            retry_message = ("%s连接中断：%s；%s秒后开始第%d/%d次请求" %
+                             (stage, reason, delay, attempt + 2, retries + 1))
+            if scan_job_id:
+                _scan_job_network_update(
+                    detail="目录连接中断，%s秒后重试（%d/%d）：%s" %
+                           (delay, attempt + 1, retries, reason),
+                    event=retry_message, level="warning")
+            _record_diagnostic("warning", "115-network", retry_message,
+                {"delay_seconds": delay, "reason": reason, "attempt": attempt + 1,
+                 "cid": getattr(SCAN_JOB_CONTEXT, "cid", "") if scan_job_id else "",
+                 "path": getattr(SCAN_JOB_CONTEXT, "path", "") if scan_job_id else ""})
+            if SERVER_STOPPING.wait(delay):
+                raise RuntimeError("backend stopping")
+
+
+def _run_115_mutation(stage, action, verify=None, retries=2):
+    """写操作仅在复核尚未完成后重试，避免响应丢失导致重复改名或移动。"""
+    for attempt in range(max(0, min(int(retries), 3)) + 1):
+        try:
+            return action()
+        except Exception as exc:
+            if not _is_transient_network_error(exc):
+                raise ValueError("%s失败：%s" % (stage, str(exc)[:180]))
+            if verify:
+                try:
+                    if verify():
+                        _record_diagnostic("info", "115-network", "%s响应中断，但复核确认操作已完成" % stage)
+                        return {"state": 1, "verified_after_error": True}
+                except Exception:
+                    pass
+            if attempt >= retries:
+                raise ValueError("%s失败：SSL连接连续中断%d次（%s）" %
+                                 (stage, attempt + 1, str(exc)[:140]))
+            delay = (1.5, 3.0, 6.0)[attempt]
+            _record_diagnostic("warning", "115-network", "%s连接中断，%s秒后重试" %
+                               (stage, delay), {"attempt": attempt + 1})
+            if SERVER_STOPPING.wait(delay):
+                raise RuntimeError("backend stopping")
+
+
+def _batch_rename_115(cookie, entries, batch_size=100):
+    """合并重命名请求；新旧名称相同的项目不会请求115。"""
+    entries = [x for x in entries if x.get("fid") and x.get("new_name") and
+               x.get("new_name") != x.get("original")]
+    for start in range(0, len(entries), batch_size):
+        form = {"files_new_name[%s]" % x["fid"]: x["new_name"]
+                for x in entries[start:start + batch_size]}
+        if form:
+            _115_json("https://webapi.115.com/files/batch_rename", cookie, form, timeout=45)
+
+
+def _batch_move_115(cookie, fids, target_cid, batch_size=100):
+    """按目标目录分组批量移动。"""
+    fids = list(dict.fromkeys(str(x) for x in fids if str(x)))
+    for start in range(0, len(fids), batch_size):
+        chunk = fids[start:start + batch_size]
+        form = {"pid": str(target_cid)}
+        for index, fid in enumerate(chunk):
+            form["fid[%d]" % index] = fid
+        if chunk:
+            _115_json("https://webapi.115.com/files/move", cookie, form, timeout=45)
+
+
+def send_task_notification(config, title, content, stage="", url="", notice_id=""):
+    """发送任务通知；仅允许 WxPusher 或企业微信机器人固定官方入口。"""
+    config = config if isinstance(config, dict) else {}
+    if config.get("enabled") is False:
+        return {"state": 1, "skipped": True}
+    provider = str(config.get("provider") or "").strip().lower()
+    title = str(title or "115 智能托管")[:100]
+    content = str(content or "")[:38000]
+    prefix = {"start": "🚀", "progress": "⏳", "success": "✅", "error": "❌",
+              "attention": "⚠️"}.get(stage, "🔔")
+    footer = "\n\n---\n通知编号：%s" % notice_id if notice_id else ""
+    rich_content = "## %s %s\n\n%s%s" % (prefix, title, content, footer)
+    if provider == "spt":
+        spt = str(config.get("spt") or "").strip()
+        if not re.fullmatch(r"SPT_[A-Za-z0-9_-]{6,}", spt):
+            raise ValueError("WxPusher SPT 格式不正确")
+        payload = {"content": rich_content, "summary": (prefix + " " + title)[:100],
+                   "contentType": 3, "spt": spt}
+        if url:
+            payload["url"] = str(url)[:1000]
+        body, _ = fetch("https://wxpusher.zjiecode.com/api/send/message/simple-push",
+                        json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=20,
+                        extra_headers={"Content-Type": "application/json", "User-Agent": "115-TMDB/1.0"})
+        result = json.loads(body.decode("utf-8", "replace"))
+        if int(result.get("code") or 0) != 1000:
+            raise ValueError(str(result.get("msg") or "WxPusher SPT 推送失败")[:120])
+        return {"state": 1, "provider": provider, "response": result}
+    if provider == "wxpusher":
+        token = str(config.get("app_token") or "").strip()
+        uid = str(config.get("uid") or "").strip()
+        if not re.fullmatch(r"AT_[A-Za-z0-9_-]{6,}", token) or not re.fullmatch(
+                r"UID_[A-Za-z0-9_-]{4,}", uid):
+            raise ValueError("WxPusher AppToken 或 UID 格式不正确")
+        payload = {"appToken": token, "content": rich_content,
+                   "summary": (prefix + " " + title)[:100], "contentType": 3, "uids": [uid]}
+        if url:
+            payload["url"] = str(url)[:1000]
+        body, _ = fetch("https://wxpusher.zjiecode.com/api/send/message",
+                        json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=20,
+                        extra_headers={"Content-Type": "application/json", "User-Agent": "115-TMDB/1.0"})
+        result = json.loads(body.decode("utf-8", "replace"))
+        if int(result.get("code") or 0) != 1000:
+            raise ValueError(str(result.get("msg") or "WxPusher 推送失败")[:120])
+        data = result.get("data") or []
+        first = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else {}
+        return {"state": 1, "provider": provider,
+                "send_record_id": first.get("sendRecordId") or result.get("sendRecordId"),
+                "message_content_id": first.get("messageContentId") or result.get("messageContentId"),
+                "response": result}
+    if provider == "wecom":
+        webhook = str(config.get("webhook") or "").strip()
+        parsed = urlparse(webhook)
+        if (parsed.scheme != "https" or parsed.hostname != "qyapi.weixin.qq.com" or
+                parsed.path != "/cgi-bin/webhook/send" or not re.fullmatch(
+                    r"[0-9a-fA-F-]{20,80}", (parse_qs(parsed.query).get("key") or [""])[0])):
+            raise ValueError("企业微信机器人 Webhook 格式不正确")
+        payload = {"msgtype": "markdown", "markdown": {"content": rich_content[:4000]}}
+        body, _ = fetch(webhook, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        timeout=20, extra_headers={"Content-Type": "application/json",
+                                                   "User-Agent": "115-TMDB/1.0"})
+        result = json.loads(body.decode("utf-8", "replace"))
+        if int(result.get("errcode") or 0) != 0:
+            raise ValueError(str(result.get("errmsg") or "企业微信推送失败")[:120])
+        return {"state": 1, "provider": provider, "response": result}
+    raise ValueError("请选择 SPT、WxPusher 标准推送或企业微信机器人")
+
+
+def _notify_quietly(config, title, content, stage=""):
+    try:
+        # 自动任务可能持有旧通知开关；只把旧配置作为无后端配置时的兜底，
+        # 正常情况始终使用用户刚保存的最新通知设置。
+        saved = _load_notify_config()
+        notify = saved if saved else _resolved_notify_config((config or {}).get("notify") or {})
+        if notify.get("enabled"):
+            return queue_notification(notify, title, content, stage, "auto_task", "")
+    except Exception as exc:
+        return {"state": 0, "message": str(exc)[:140]}
+    return {"state": 1, "skipped": True}
+
+
+# ==================== 媒体库刷新通知（整批任务完成后触发） ====================
+
+MEDIA_HOOK_DEFAULT = {
+    "enabled": False, "url": "", "token": "", "drive": "", "mount_prefix": "",
+    "notify_result": True, "max_paths": 20
+}
+
+
+def _load_media_hook_config():
+    try:
+        with open(MEDIA_HOOK_CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return dict(MEDIA_HOOK_DEFAULT, **data) if isinstance(data, dict) else dict(MEDIA_HOOK_DEFAULT)
+    except Exception:
+        return dict(MEDIA_HOOK_DEFAULT)
+
+
+def _save_media_hook_config(config):
+    config = config if isinstance(config, dict) else {}
+    current = _load_media_hook_config()
+    saved = dict(current)
+    saved["enabled"] = bool(config.get("enabled"))
+    saved["notify_result"] = config.get("notify_result") is not False
+    for key in ("url", "token", "drive", "mount_prefix"):
+        value = config.get(key)
+        if value is None:
+            continue
+        value = str(value).strip()
+        # 掩码回传（••••）表示未修改，保留原值
+        if key == "token" and ("\u2022" in value or "•" in value):
+            continue
+        saved[key] = value[:500]
+    try:
+        saved["max_paths"] = max(1, min(50, int(config.get("max_paths") or current.get("max_paths") or 20)))
+    except Exception:
+        saved["max_paths"] = 20
+    url = str(saved.get("url") or "").strip()
+    if url:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("媒体库刷新地址必须是 http/https 完整网址")
+    tmp = MEDIA_HOOK_CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(saved, f, ensure_ascii=False)
+    os.replace(tmp, MEDIA_HOOK_CONFIG_FILE)
+    return saved
+
+
+def _masked_media_hook_config():
+    config = _load_media_hook_config()
+    config = dict(config)
+    if config.get("token"):
+        config["token"] = "••••••" + str(config["token"])[-4:]
+    config["configured"] = bool(_load_media_hook_config().get("url"))
+    return config
+
+
+def _hook_path(path, mount_prefix=""):
+    """把 115 网盘内的目录路径转成媒体库可识别的路径（可选挂载前缀）。"""
+    path = "/" + str(path or "").strip().strip("/")
+    prefix = str(mount_prefix or "").strip().rstrip("/")
+    if prefix and not path.startswith(prefix + "/"):
+        path = prefix + path
+    return re.sub(r"/{2,}", "/", path) or "/"
+
+
+def _dedupe_parent_paths(paths, limit=20):
+    """去重并丢弃已被父目录覆盖的子目录，减少刷新请求数。"""
+    clean = []
+    for item in paths:
+        item = "/" + str(item or "").strip().strip("/")
+        if item and item != "/" and item not in clean:
+            clean.append(item)
+    clean.sort(key=len)
+    kept = []
+    for item in clean:
+        if any(item == k or item.startswith(k + "/") for k in kept):
+            continue
+        kept.append(item)
+    return kept[:max(1, int(limit or 20))]
+
+
+def _collapse_refresh_paths(paths, limit=20, roots=None):
+    """目录太多时逐层向上收敛，而不是截断丢弃，保证整批资源都会被扫到。
+
+    同一父目录下有 3 个及以上新目录就改发父目录；仍然超过上限时退回媒体库根目录。
+    """
+    kept = _dedupe_parent_paths(paths, 500)
+    for _ in range(6):
+        if len(kept) <= limit:
+            return kept
+        groups = {}
+        for item in kept:
+            groups.setdefault(os.path.dirname(item) or "/", []).append(item)
+        merged = []
+        for parent, children in groups.items():
+            if len(children) >= 3 and parent not in ("", "/"):
+                merged.append(parent)
+            else:
+                merged.extend(children)
+        merged = _dedupe_parent_paths(merged, 500)
+        if merged == kept:
+            break
+        kept = merged
+    if len(kept) > limit:
+        root_paths = _dedupe_parent_paths(
+            [x for x in (roots or []) if str(x or "").strip()], limit)
+        if root_paths and all(
+                any(x == r or x.startswith(r + "/") for r in root_paths) for x in kept):
+            return root_paths
+    return kept[:limit]
+
+
+def collect_refresh_paths(result, base_paths=None, limit=20):
+    """从一批整理/重命名结果里收集需要媒体库刷新的目标目录。"""
+    base_paths = base_paths or {}
+    raw = []
+    for entry in (result or {}).get("results") or []:
+        if not isinstance(entry, dict) or not entry.get("state"):
+            continue
+        full = str(entry.get("destination_path") or "")
+        if not full:
+            relative = str(entry.get("destination_relative") or "")
+            media_type = entry.get("media_type") or ""
+            base = (base_paths.get("movie_path") if media_type == "movie" else
+                    (base_paths.get("anime_path") or base_paths.get("tv_path")
+                     if media_type == "anime" else base_paths.get("tv_path")))
+            if relative and base:
+                full = str(base).rstrip("/") + "/" + relative.lstrip("/")
+        if not full:
+            # 仅重命名未移动：刷新原目录
+            full = str(entry.get("source_path") or "") + "/" + str(entry.get("new_name") or "")
+        directory = os.path.dirname(full.rstrip("/"))
+        if directory:
+            raw.append(directory)
+    roots = [str((base_paths or {}).get(k) or "").rstrip("/")
+             for k in ("movie_path", "tv_path", "anime_path")]
+    return _collapse_refresh_paths(raw, limit, roots)
+
+
+def trigger_media_refresh(paths, config=None):
+    """整批任务完成后，通知媒体库对目标目录做增量扫描识别。"""
+    config = dict(_load_media_hook_config(), **(config or {}))
+    if not config.get("enabled"):
+        return {"state": 1, "skipped": True, "message": "媒体库刷新未开启"}
+    url = str(config.get("url") or "").strip()
+    if not url:
+        return {"state": 0, "message": "未配置媒体库刷新地址"}
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return {"state": 0, "message": "媒体库刷新地址无效"}
+    targets = _collapse_refresh_paths(
+        [_hook_path(x, config.get("mount_prefix")) for x in (paths or [])],
+        config.get("max_paths") or 20)
+    if not targets:
+        return {"state": 1, "skipped": True, "message": "本批没有需要刷新的目录", "paths": []}
+    token = str(config.get("token") or "").strip()
+    drive = str(config.get("drive") or "").strip()
+    headers = {"Content-Type": "application/json", "User-Agent": "115-TMDB/1.0"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    def _send_one(target):
+        payload = {"path": target}
+        if drive:
+            payload["drive"] = drive
+        last_error = ""
+        for attempt in range(2):
+            try:
+                body, _ = fetch(url, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                                timeout=20, extra_headers=headers, throttle=False)
+                text = body.decode("utf-8", "replace")[:300]
+                try:
+                    data = json.loads(text)
+                except Exception:
+                    data = {}
+                if isinstance(data, dict) and (data.get("code") not in (None, 0, 200)
+                                               or data.get("state") is False):
+                    raise ValueError(str(data.get("message") or data.get("msg") or text)[:160])
+                return {"path": target, "state": 1, "response": text}
+            except Exception as exc:
+                last_error = _scrub_diagnostic_text(exc)[:200] or type(exc).__name__
+                if attempt == 0:
+                    time.sleep(2)
+        return {"path": target, "state": 0, "message": last_error}
+
+    # 媒体库不是 115，不受 115 限速约束；多个目录并发通知，结果顺序与 targets 一致。
+    started = time.monotonic()
+    if len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=min(3, len(targets))) as pool:
+            results = list(pool.map(_send_one, targets))
+    else:
+        results = [_send_one(targets[0])]
+    ok = sum(1 for x in results if x.get("state"))
+    summary = "媒体库刷新：成功 %d/%d 个目录" % (ok, len(targets))
+    _record_diagnostic("info" if ok == len(targets) else "warning", "media_hook", summary,
+                       {"paths": targets, "seconds": round(time.monotonic() - started, 1)})
+    return {"state": 1 if ok else 0, "sent": ok, "total": len(targets),
+            "paths": targets, "results": results, "message": summary}
+
+
+def media_refresh_after_batch(result, base_paths=None, source="manual"):
+    """整批任务完成后的统一入口：收集目标目录 → 通知媒体库 → 回写结果。"""
+    try:
+        config = _load_media_hook_config()
+        if not config.get("enabled") or not (result or {}).get("results"):
+            return None
+        paths = collect_refresh_paths(result, base_paths, config.get("max_paths") or 20)
+        if not paths:
+            return None
+        hook = trigger_media_refresh(paths, config)
+        if isinstance(result, dict):
+            result["media_refresh"] = hook
+        if config.get("notify_result") is not False:
+            lines = ["本批任务已完成，已通知媒体库刷新识别以下目录：", ""]
+            lines += ["- " + x for x in (hook.get("paths") or [])]
+            failed = [x for x in (hook.get("results") or []) if not x.get("state")]
+            if failed:
+                lines += ["", "刷新失败："] + ["- %s：%s" % (x.get("path"), x.get("message"))
+                                               for x in failed]
+            _notify_quietly(None, "媒体库刷新（%s）" % source, "\n".join(lines),
+                            "success" if not failed else "error")
+        return hook
+    except Exception as exc:
+        _record_diagnostic("warning", "media_hook",
+                           "媒体库刷新失败：" + _scrub_diagnostic_text(exc)[:200])
+        return {"state": 0, "message": _scrub_diagnostic_text(exc)[:200]}
+
+
+def _task_notification_content(result, max_chars=3800):
+    """把任务结果整理成一条可读的详细通知，并为微信长度限制安全截断。"""
+    result = result if isinstance(result, dict) else {}
+    if result.get("cancelled"):
+        return "任务已被手动取消。\n\n%s" % str(
+            result.get("message") or "已停止执行")[:1000]
+    if not result.get("state"):
+        return "任务执行失败。\n\n❌ 失败原因\n%s" % str(
+            result.get("message") or "未知错误")[:1000]
+    summary = ("扫描 %(scanned)s 个，成功 %(success)s 个，失败 %(failed)s 个；"
+               "重命名 %(renamed)s 个，移动 %(moved)s 个。" % {
+                   "scanned": result.get("scanned", 0),
+                   "success": result.get("success", 0),
+                   "failed": result.get("failed", 0),
+                   "renamed": result.get("renamed", 0),
+                   "moved": result.get("moved", 0)})
+    if int(result.get("auto_retry_attempted") or 0):
+        summary += ("\n首次成功 %d 个；网络失败自动重试成功 %d 个，重试后仍失败 %d 个。" % (
+            int(result.get("initial_success") or 0),
+            int(result.get("auto_retry_success") or 0),
+            int(result.get("auto_retry_failed") or 0)))
+    if int(result.get("job_retry_attempted") or 0):
+        summary += "\n任务扫描阶段曾因网络中断，已自动补跑成功。"
+    if result.get("duration_seconds") is not None:
+        summary += "\n总耗时：%.1f 秒。" % float(result.get("duration_seconds") or 0)
+    events = []
+    for entry in result.get("results") or []:
+        if not isinstance(entry, dict):
+            continue
+        original = str(entry.get("original") or "文件 ID：%s" % entry.get("fid", "未知"))
+        source_dir = str(entry.get("source_path") or "/").rstrip("/")
+        source = (source_dir + "/" + original) if source_dir else "/" + original
+        if not entry.get("state"):
+            events.append("❌ 处理失败\n%s\n原因：%s" % (
+                source, str(entry.get("message") or "未知错误")))
+            continue
+        for folder in entry.get("folder_events") or []:
+            action = "创建" if folder.get("created") else "复用"
+            kind = "季文件夹" if folder.get("kind") == "season_folder" else "媒体文件夹"
+            events.append("✅ %s%s\n%s（目录 ID：%s）" % (
+                action, kind, folder.get("name") or "未命名", folder.get("cid") or ""))
+        new_name = str(entry.get("new_name") or original)
+        if new_name != original:
+            events.append("✅ 重命名视频\n%s → %s" % (original, new_name))
+        if entry.get("destination_relative"):
+            target = str(entry.get("destination_path") or ("目标目录 ID：%s/%s" % (
+                entry.get("target_cid") or "未知", entry.get("destination_relative"))))
+            events.append("✅ 分类移动\n%s → %s" % (source, target))
+        for subtitle in entry.get("subtitle_results") or []:
+            old_sub = str(subtitle.get("original") or "字幕文件")
+            new_sub = str(subtitle.get("new_name") or old_sub)
+            detail = old_sub + ((" → " + new_sub) if new_sub != old_sub else "")
+            if subtitle.get("state"):
+                events.append("✅ 整理字幕\n" + detail)
+            else:
+                events.append("❌ 字幕处理失败\n%s\n原因：%s" % (
+                    detail, subtitle.get("message") or "未知错误"))
+    for cleanup in result.get("cleanup") or []:
+        path = str(cleanup.get("path") or cleanup.get("name") or "未知文件夹")
+        if cleanup.get("state"):
+            events.append("✅ 空文件夹移入回收站\n" + path)
+        else:
+            events.append("❌ 空文件夹清理失败\n%s\n原因：%s" % (
+                path, cleanup.get("message") or "未知错误"))
+    lines = [summary, "", "具体事件："]
+    included = 0
+    for event in events:
+        candidate = "\n\n".join(lines + [event])
+        if len(candidate) > max_chars:
+            break
+        lines.append(event)
+        included += 1
+    if not events:
+        lines.append(str(result.get("message") or "没有产生文件变更"))
+    if included < len(events):
+        lines.append("另外还有 %d 条事件，请在状态日志中查看。" % (len(events) - included))
+    return "\n\n".join(lines)
+
+
+def _list_115_dir(cookie, cid, use_cache=True):
+    cache = getattr(DIR_CACHE_LOCAL, "items", None)
+    cache_key = str(cid)
+    if use_cache and isinstance(cache, dict) and cache_key in cache:
+        return cache[cache_key]
+    offset, items = 0, []
+    while True:
+        qs = urlencode({"aid": 1, "cid": str(cid), "limit": 1150, "offset": offset,
+                        "show_dir": 1, "count_folders": 1, "cur": 1, "format": "json"})
+        data = _115_json(FILES_API_URL + "?" + qs, cookie,
+                         stage="读取目录 %s" % cid)
+        page = data.get("data") if isinstance(data.get("data"), list) else []
+        items.extend(page)
+        count = int(data.get("count") or len(items))
+        if not page or len(items) >= count or len(page) < 1150:
+            if use_cache and isinstance(cache, dict):
+                cache[cache_key] = items
+            return items
+        offset += len(page)
+
+
+_SIZE_UNIT_MULTIPLIERS = {
+    "B": 1, "K": 1024, "KB": 1024, "M": 1024 ** 2, "MB": 1024 ** 2,
+    "G": 1024 ** 3, "GB": 1024 ** 3, "T": 1024 ** 4, "TB": 1024 ** 4,
+    "P": 1024 ** 5, "PB": 1024 ** 5,
+}
+
+
+def _parse_115_size_value(value):
+    """解析 category/get 里的大小字段：有的账号/版本返回原始字节数
+    （数字或纯数字字符串），有的返回已经格式化好的人类可读字符串
+    （比如 "1.71GB"，跟 115 客户端界面上显示的一样）。两种都要能解析成
+    字节数，否则无法判断目录是否变大。返回 None 表示这个值确实解析不了。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    s = str(value).strip()
+    if s == "":
+        return 0  # 空字符串：115 对空目录常见的表示方式，视为合法的 0
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        pass
+    m = re.match(r'^([\d.]+)\s*([A-Za-z]+)$', s)
+    if m:
+        multiplier = _SIZE_UNIT_MULTIPLIERS.get(m.group(2).upper())
+        if multiplier is not None:
+            try:
+                return int(float(m.group(1)) * multiplier)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _get_115_dir_size(cookie, cid):
+    """轻量查询目录（含子目录）总大小，用于“监听有没有新文件写入”，
+    不做完整列目录（比 _list_115_dir 省请求、也更快）。
+    115 category/get 在不同账号/客户端版本下返回的字段名、以及字段的
+    值格式（原始字节数 vs. 已格式化的 "1.71GB" 这种字符串）都可能不同，
+    这里做多字段 + 多格式兜底；如果全部解析不了，记一条诊断日志（带上
+    原始值）方便对照实际响应调整。
+    """
+    qs = urlencode({"cid": str(cid), "aid": 1})
+    data = _115_json("https://webapi.115.com/category/get?" + qs, cookie,
+                     stage="读取目录体积 %s" % cid, retries=1)
+    payload = data.get("data") if isinstance(data.get("data"), dict) else data
+    if not isinstance(payload, dict):
+        return None
+    for key in ("size_byte", "size", "total_size"):
+        if key not in payload:
+            continue
+        parsed = _parse_115_size_value(payload.get(key))
+        if parsed is not None:
+            return parsed
+    _record_diagnostic("warning", "dir-watch",
+                       "无法从 category/get 响应中解析目录大小，字段名或格式可能与预期不同",
+                       {"cid": str(cid),
+                        "keys": ",".join(sorted(str(k) for k in payload.keys()))[:200],
+                        "size_byte": repr(payload.get("size_byte"))[:40],
+                        "size": repr(payload.get("size"))[:40],
+                        "total_size": repr(payload.get("total_size"))[:40]})
+    return None
+
+
+def _dir_watch_get_state(cid):
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        row = db.execute(
+            "SELECT last_size,pending_size,stable_rounds FROM dir_watch_state WHERE cid=?",
+            (str(cid),)).fetchone()
+    if not row:
+        return None, None, 0
+    pending = row["pending_size"]
+    return (int(row["last_size"] or 0), None if pending is None else int(pending),
+            int(row["stable_rounds"] or 0))
+
+
+def _dir_watch_set_state(cid, last_size, pending_size, stable_rounds):
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        db.execute(
+            """INSERT INTO dir_watch_state(cid,last_size,pending_size,stable_rounds,updated_at)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(cid) DO UPDATE SET last_size=excluded.last_size,
+                   pending_size=excluded.pending_size, stable_rounds=excluded.stable_rounds,
+                   updated_at=excluded.updated_at""",
+            (str(cid), int(last_size), None if pending_size is None else int(pending_size),
+             int(stable_rounds), time.time()))
+        db.commit()
+
+
+def _dir_watch_prune(keep_cids):
+    """待整理目录列表变化后，清理已不再监听的目录残留状态（数据卫生，非功能必需）。"""
+    keep = [str(x) for x in (keep_cids or []) if str(x)]
+    with ORGANIZER_LOCK, _organizer_db() as db:
+        if keep:
+            placeholders = ",".join("?" * len(keep))
+            db.execute("DELETE FROM dir_watch_state WHERE cid NOT IN (%s)" % placeholders, keep)
+        else:
+            db.execute("DELETE FROM dir_watch_state")
+        db.commit()
+
+
+def _dir_size_watcher():
+    """轮询待整理目录的总体积；发现体积增大且之后趋于稳定（写入完成）时触发
+    一次整理。跟"定时自动整理"（AUTO_JOB）是否开启完全无关——自己有独立的
+    开关和配置（WATCH_JOB），可以单独开、单独跑：
+    - 如果"定时自动整理"当前也开着：复用它的调度循环，把 next_run 提前到
+      现在（或标记 watch_pending_trigger 等它当前任务跑完），不改动那条
+      路径本身的行为；
+    - 如果"定时自动整理"没开：自己直接起一个一次性任务线程（跟手动点"立即
+      扫描"是同一条执行路径），不依赖 _auto_worker 是否在跑。
+    两种情况都通过 AUTO_JOB["running"] 这个共享标记防止和别的任务重叠。
+
+    体积减小（删除，或本程序整理完把文件移出目录）不触发，直接更新基线，
+    避免“整理完 → 目录变小 → 又触发一次扫描”的空转循环。
+
+    轮询间隔是“空闲慢、活跃快”两档，而不是恒定频率死等：
+    - 平时（所有目录都在基线上，没有检测到写入）用较长的 watch_interval_seconds
+      （默认 90 秒），几乎不产生额外请求；
+    - 一旦有目录进入“观察中”（体积正在变化、还没稳定），本轮结束后改用更短的
+      watch_active_interval_seconds（默认 15 秒）紧盯，直到判定写入完成为止；
+    - 判定完成、触发一次之后自动退回慢档。
+    这样比固定间隔轮询更省（空闲时几乎不耗请求），也更快（真正有文件在传时
+    响应比固定间隔更灵敏）。
+    """
+    idle_wait = 30
+    last_pruned_cids = None
+    while not SERVER_STOPPING.is_set() and not DIR_WATCH_STOP.is_set():
+        with AUTO_LOCK:
+            watch_enabled = bool(WATCH_JOB.get("enabled"))
+            config = dict(WATCH_JOB.get("config") or {}) if watch_enabled else {}
+        if not watch_enabled:
+            last_pruned_cids = None
+            if DIR_WATCH_STOP.wait(idle_wait):
+                break
+            continue
+        try:
+            interval = max(30, min(int(config.get("watch_interval_seconds") or 90), 1800))
+        except (TypeError, ValueError):
+            interval = 90
+        try:
+            active_interval = max(5, min(int(config.get("watch_active_interval_seconds") or 15), interval))
+        except (TypeError, ValueError):
+            active_interval = min(15, interval)
+        try:
+            stable_target = max(1, min(int(config.get("watch_stable_rounds") or 2), 5))
+        except (TypeError, ValueError):
+            stable_target = 2
+        cookie = str(config.get("cookie") or "")
+        source_cids = [str(x) for x in (config.get("source_cids") or []) if str(x)]
+        any_active = False
+        # 整理任务会密集读取、改名和移动。此时暂停体积轮询，任务结束后再留
+        # 10 秒冷却期，避免监听请求与整理请求争抢同一条115连接。
+        with AUTO_LOCK:
+            organize_running = bool(AUTO_JOB.get("running"))
+        pause_until = WATCH_PAUSE_UNTIL
+        if organize_running or ORGANIZE_EXEC_LOCK.locked() or time.time() < pause_until:
+            remaining = max(1.0, pause_until - time.time()) if not organize_running else 5.0
+            if DIR_WATCH_STOP.wait(min(5.0, remaining)):
+                break
+            continue
+        if source_cids != last_pruned_cids:
+            # 待整理目录列表变化（增删）时，清掉不再监听的目录留下的旧状态。
+            try:
+                _dir_watch_prune(source_cids)
+            except Exception:
+                pass
+            last_pruned_cids = list(source_cids)
+        if cookie and source_cids:
+            for cid in source_cids:
+                if not re.fullmatch(r"\d{1,20}", cid) or (SERVER_STOPPING.is_set() or DIR_WATCH_STOP.is_set()):
+                    continue
+                try:
+                    size = _get_115_dir_size(cookie, cid)
+                    if size is None:
+                        continue
+                    last_size, pending_size, stable_rounds = _dir_watch_get_state(cid)
+                    first_seen = last_size is None
+                    if first_seen:
+                        # 该目录第一次被监听：基线按 0 处理（而不是把现有的积压大小
+                        # 直接当基线、静默跳过），这样已经堆积在里面的文件也会被当作
+                        # "增大"走一遍下面的观察/稳定判断，不用等到下一次无关的大小
+                        # 变化才被处理。防抖（稳定 N 轮才触发）本身已能避免把正在写入
+                        # 的半个文件当成完成；触发一次之后基线会照常转为动态基线，
+                        # 不会一直固定为 0，不会重新引入"整理完→变小→又触发"的死循环。
+                        last_size = 0
+                    if pending_size is None:
+                        if size > last_size:
+                            _dir_watch_set_state(cid, last_size, size, 0)  # 开始观察是否稳定
+                            any_active = True
+                        elif size != last_size or first_seen:
+                            _dir_watch_set_state(cid, size, None, 0)  # 变小，或首次见到就是空目录：直接记录基线
+                        continue
+                    if size == pending_size:
+                        stable_rounds += 1
+                        if stable_rounds >= stable_target:
+                            triggered_now = False
+                            queued_pending = False
+                            standalone_config = None
+                            with AUTO_LOCK:
+                                if AUTO_JOB.get("enabled"):
+                                    # 定时自动整理本身也开着：复用它的调度循环。
+                                    if AUTO_JOB.get("running"):
+                                        # 任务正在跑：不丢弃这次触发，标记待处理，
+                                        # 由 _auto_worker 在任务结束后消费。
+                                        AUTO_JOB["watch_pending_trigger"] = True
+                                        queued_pending = True
+                                    else:
+                                        AUTO_JOB["next_run"] = time.time()
+                                        triggered_now = True
+                                elif not AUTO_JOB.get("running"):
+                                    # 定时自动整理没开：监听独立触发一次性任务，
+                                    # 走跟手动"立即扫描"完全相同的执行路径。
+                                    AUTO_JOB["running"] = True
+                                    AUTO_JOB["started_at"] = time.time()
+                                    standalone_config = dict(config)
+                                    triggered_now = True
+                                # else：定时任务没开，但恰好有别的任务（比如手动
+                                # 扫描）正在跑——这里既没有 _auto_worker 帮忙消费
+                                # pending 标记，也不能直接抢跑，所以既不重置基线、
+                                # 也不推进 stable_rounds，下一轮轮询会原样重新判断，
+                                # 等那个任务结束后自然能顺利触发，不会丢事件。
+                            if triggered_now or queued_pending:
+                                _dir_watch_set_state(cid, size, None, 0)
+                                if standalone_config is not None:
+                                    # 目录体积监听独立触发的任务，通知文案与"定时整理
+                                    # 任务"保持一致，便于用户区分它不是手动点的立即扫描。
+                                    threading.Thread(target=_run_once_worker,
+                                                     args=(standalone_config, "定时整理任务"),
+                                                     daemon=True).start()
+                                _record_diagnostic("info", "dir-watch",
+                                    "监测到目录体积增大且已稳定，%s" %
+                                    ("提前触发一次整理" if triggered_now else "已标记为待处理（当前有任务在运行）"),
+                                    {"cid": cid, "size_byte": size})
+                            else:
+                                # 有别的任务占着 running，先原样保留、不推进，
+                                # 下一轮快速重试（active 档），等它让开就能触发。
+                                _dir_watch_set_state(cid, last_size, pending_size, stable_rounds - 1)
+                                any_active = True
+                        else:
+                            _dir_watch_set_state(cid, last_size, pending_size, stable_rounds)
+                            any_active = True
+                    elif size > pending_size:
+                        _dir_watch_set_state(cid, last_size, size, 0)  # 还在继续写入，重新计时
+                        any_active = True
+                    else:
+                        _dir_watch_set_state(cid, size, None, 0)  # 期间又变小了，放弃本轮观察
+                except Exception as exc:
+                    _record_diagnostic("warning", "dir-watch",
+                                       "目录体积监听出错：%s" % str(exc)[:160], {"cid": cid})
+        if DIR_WATCH_STOP.wait(active_interval if any_active else interval):
+            break
+
+
+def _manual_scan_worker(job_id, cookie, roots, recursive, options):
+    """后台并发目录扫描；HTTP 请求立即返回 job_id，前端轮询实时进度。"""
+    stats = {"read": 0, "included": 0, "unsupported": 0, "small": 0,
+             "iso": 0, "strm": 0, "m2ts": 0, "dot": 0, "sample": 0}
+    queue = deque((str(x["cid"]), str(x.get("path") or "/")) for x in roots)
+    visited, seen_fids, files = set(), set(), []
+    minimum = max(0, int(options.get("min_size_mb") or 0)) * 1024 * 1024
+
+    def load(entry):
+        cid, path = entry
+        SCAN_JOB_CONTEXT.job_id = job_id
+        SCAN_JOB_CONTEXT.cid = cid
+        SCAN_JOB_CONTEXT.path = path
+        with SCAN_JOB_LOCK:
+            job = SCAN_JOBS.get(job_id)
+            if job:
+                job.update({"current_cid": cid, "current_path": path,
+                            "scan_detail": "正在连接 115 并读取目录：%s（目录 ID %s）" % (path, cid),
+                            "updated_at": time.time()})
+        try:
+            return cid, path, _list_115_dir(cookie, cid, use_cache=False)
+        finally:
+            for key in ("job_id", "cid", "path"):
+                if hasattr(SCAN_JOB_CONTEXT, key):
+                    delattr(SCAN_JOB_CONTEXT, key)
+
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            while queue:
+                with SCAN_JOB_LOCK:
+                    job = SCAN_JOBS.get(job_id)
+                    if not job or job.get("cancelled"):
+                        raise RuntimeError("__cancel__")
+                batch = []
+                while queue and len(batch) < 3:
+                    entry = queue.popleft()
+                    if entry[0] not in visited:
+                        visited.add(entry[0]); batch.append(entry)
+                if not batch:
+                    continue
+                futures = [pool.submit(load, entry) for entry in batch]
+                for future in as_completed(futures):
+                    cid, path, entries = future.result()
+                    with SCAN_JOB_LOCK:
+                        job = SCAN_JOBS.get(job_id)
+                        if job:
+                            job.update({"current_cid": cid, "current_path": path,
+                                        "scan_detail": "已收到 115 目录响应：%s（%d 个条目），正在筛选" %
+                                                       (path, len(entries)),
+                                        "request_started_at": 0, "updated_at": time.time()})
+                    for item in entries:
+                        if item.get("fid") is not None and item.get("n"):
+                            name = str(item.get("n") or "")
+                            ext = os.path.splitext(name)[1].lower()
+                            stats["read"] += 1
+                            reason = "included"
+                            if ext not in VIDEO_EXTS: reason = "unsupported"
+                            elif options.get("skip_dot", True) and name.startswith("."): reason = "dot"
+                            elif options.get("skip_sample", True) and re.search(
+                                    r"(?:^|[ ._-])(sample|样片)(?:[ ._-]|$)", name, re.I): reason = "sample"
+                            elif ext == ".iso" and not options.get("allow_iso", True): reason = "iso"
+                            elif ext == ".strm" and not options.get("allow_strm", True): reason = "strm"
+                            elif ext == ".m2ts" and not options.get("allow_non_bluray_m2ts", False) and not re.search(
+                                    r"(?:^|/)(?:bdmv)(?:/|$)|blu[- ._]?ray", path + "/" + name, re.I): reason = "m2ts"
+                            else:
+                                size = int(item.get("s") or item.get("size") or 0)
+                                if minimum and ext != ".strm" and size and size < minimum: reason = "small"
+                            stats[reason] = stats.get(reason, 0) + 1
+                            if reason == "included":
+                                fid = str(item.get("fid"))
+                                if fid not in seen_fids:
+                                    seen_fids.add(fid)
+                                files.append({"fid": fid, "name": name, "path": path,
+                                                  "size": int(item.get("s") or item.get("size") or 0),
+                                                  "sha": str(item.get("sha") or item.get("sha1") or "").upper(),
+                                                  "source_cid": cid})
+                                if len(files) > 500:
+                                    raise ValueError("筛选后超过 500 个视频，请缩小目录范围或提高最小大小")
+                        elif recursive and item.get("cid") is not None and item.get("fid") is None:
+                            subpath = path.rstrip("/") + "/" + str(item.get("n") or item.get("cid"))
+                            queue.append((str(item.get("cid")), subpath or "/"))
+                    with SCAN_JOB_LOCK:
+                        job = SCAN_JOBS.get(job_id)
+                        if job:
+                            job.update({"found": len(files), "dirs_scanned": len(visited),
+                                        "queued_dirs": len(queue), "current_path": path,
+                                        "stats": dict(stats), "updated_at": time.time()})
+        with SCAN_JOB_LOCK:
+            job = SCAN_JOBS.get(job_id)
+            if job:
+                job.update({"status": "done", "files": files, "stats": stats,
+                            "found": len(files), "queued_dirs": 0, "updated_at": time.time()})
+    except Exception as exc:
+        if str(exc) != "__cancel__":
+            _record_diagnostic("error", "manual_scan", "手动目录扫描失败：%s" % str(exc)[:200],
+                               {"job_id": job_id})
+        with SCAN_JOB_LOCK:
+            job = SCAN_JOBS.get(job_id)
+            if job:
+                job.update({"status": "cancelled" if str(exc) == "__cancel__" else "error",
+                            "error": "" if str(exc) == "__cancel__" else str(exc)[:300],
+                            "scan_detail": "扫描已取消" if str(exc) == "__cancel__" else
+                                           "目录扫描失败：" + str(exc)[:240],
+                            "updated_at": time.time()})
+
+
+def _start_manual_scan(params):
+    cookie = str(params.get("cookie") or "")
+    roots = params.get("roots") or []
+    if not cookie or not isinstance(roots, list) or not roots or len(roots) > 50:
+        raise ValueError("缺少 CK 或待扫描目录")
+    clean_roots = []
+    for root in roots:
+        cid = str((root or {}).get("cid") or "")
+        if not re.fullmatch(r"\d{1,20}", cid):
+            raise ValueError("待扫描目录 ID 无效")
+        clean_roots.append({"cid": cid, "path": str((root or {}).get("path") or "/")[:1000]})
+    job_id = secrets.token_hex(12)
+    now = time.time()
+    with SCAN_JOB_LOCK:
+        # 清理一小时前的历史任务，避免长期开启后端时积累。
+        for old_id in [key for key, value in SCAN_JOBS.items()
+                       if now - float(value.get("updated_at") or now) > 3600]:
+            SCAN_JOBS.pop(old_id, None)
+        SCAN_JOBS[job_id] = {"status": "running", "created_at": now, "updated_at": now,
+                             "found": 0, "dirs_scanned": 0, "queued_dirs": len(clean_roots),
+                             "current_path": clean_roots[0]["path"], "current_cid": clean_roots[0]["cid"],
+                             "scan_detail": "准备读取目录：%s（目录 ID %s）" %
+                                            (clean_roots[0]["path"], clean_roots[0]["cid"]),
+                             "scan_event_seq": 0, "scan_last_event": "",
+                             "request_attempt": 0, "request_total_attempts": 0,
+                             "request_started_at": 0, "request_timeout": 60,
+                             "stats": {}, "cancelled": False}
+    threading.Thread(target=_manual_scan_worker,
+                     args=(job_id, cookie, clean_roots, bool(params.get("recursive")),
+                           params.get("options") if isinstance(params.get("options"), dict) else {}),
+                     daemon=True).start()
+    return job_id
+
+
+def run_tmdb_preview(params):
+    """TMDB 识别 + 可选目标冲突预检 + 待确认项持久化；同步与后台任务共用。"""
+    preview_started = time.monotonic()
+    try:
+        result = build_tmdb_proposals(params)
+    except ValueError as exc:
+        if str(exc) != "__cancel__":
+            _record_diagnostic("error", "tmdb_preview", "TMDB 扫描请求失败",
+                               {"seconds": round(time.monotonic() - preview_started, 2),
+                                "reason": str(exc)[:160]})
+        raise
+    _record_diagnostic("info", "tmdb_preview", "TMDB 识别请求完成",
+                       {"files": int(result.get("total") or 0),
+                        "errors": sum(1 for x in result.get("items") or []
+                                      if x.get("status") == "error"),
+                        "seconds": round(time.monotonic() - preview_started, 2)})
+    if params.get("target_preflight"):
+        check = _target_conflict_check(str(params.get("cookie") or ""),
+                                       result.get("items") or [], params, source="manual")
+        result.update(check)
+    if params.get("persist_attention"):
+        result["attention_saved"] = _save_attention_records(
+            result.get("items") or [], "manual", _safe_failure_context(params))
+    return result
+
+
+def _preview_worker(job_id, params):
+    PREVIEW_JOB_CONTEXT.job_id = job_id
+    try:
+        result = run_tmdb_preview(params)
+        with PREVIEW_JOB_LOCK:
+            job = PREVIEW_JOBS.get(job_id)
+            if job:
+                job.update({"status": "cancelled" if job.get("cancelled") else "done",
+                            "result": result, "done": job.get("total", 0),
+                            "updated_at": time.time()})
+    except Exception as exc:
+        cancelled = str(exc) == "__cancel__"
+        if not cancelled and not isinstance(exc, ValueError):
+            _record_diagnostic("error", "tmdb_preview", "TMDB 后台识别异常：%s" % type(exc).__name__,
+                               {"reason": str(exc)[:200]})
+        with PREVIEW_JOB_LOCK:
+            job = PREVIEW_JOBS.get(job_id)
+            if job:
+                job.update({"status": "cancelled" if cancelled else "error",
+                            "error": _scrub_diagnostic_text(exc)[:300] or type(exc).__name__,
+                            "updated_at": time.time()})
+    finally:
+        PREVIEW_JOB_CONTEXT.job_id = ""
+
+
+def _start_preview_job(params):
+    files = params.get("files") or []
+    if not isinstance(files, list) or not files:
+        raise ValueError("没有可识别的视频文件")
+    job_id = secrets.token_hex(12)
+    now = time.time()
+    with PREVIEW_JOB_LOCK:
+        for old_id in [key for key, value in PREVIEW_JOBS.items()
+                       if value.get("status") != "running" and
+                       now - float(value.get("updated_at") or now) > 600]:
+            PREVIEW_JOBS.pop(old_id, None)
+        # 同一时间只跑一个识别任务，旧任务标记取消，避免 TMDB 请求叠加。
+        for value in PREVIEW_JOBS.values():
+            if value.get("status") == "running":
+                value["cancelled"] = True
+        PREVIEW_JOBS[job_id] = {"status": "running", "created_at": now, "updated_at": now,
+                                "done": 0, "total": len(files), "current": "",
+                                "stage": "tmdb", "cancelled": False}
+    threading.Thread(target=_preview_worker, args=(job_id, params), daemon=True).start()
+    return job_id
+
+
+def _locate_115_file(cookie, fid, cids):
+    """从指定目录实时核对文件当前位置和名称；不使用本轮旧目录缓存。"""
+    fid = str(fid or "")
+    for cid in dict.fromkeys(str(x or "") for x in cids if str(x or "")):
+        for entry in _list_115_dir(cookie, cid, use_cache=False):
+            if str(entry.get("fid") or "") == fid:
+                return {"cid": cid, "name": str(entry.get("n") or entry.get("name") or "")}
+    return None
+
+
+SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx"}
+
+
+def _sidecar_subtitles(cookie, source_cid, video_name):
+    """查找同目录、同主文件名的外挂字幕，并保留语言/版本后缀。"""
+    if not re.fullmatch(r"\d{1,20}", str(source_cid or "")):
+        return []
+    video_stem = os.path.splitext(os.path.basename(str(video_name or "")))[0]
+    if not video_stem:
+        return []
+    prefix = video_stem.casefold()
+    matches = []
+    for entry in _list_115_dir(cookie, source_cid):
+        if entry.get("fid") is None or not entry.get("n"):
+            continue
+        name = os.path.basename(str(entry.get("n") or ""))
+        stem, ext = os.path.splitext(name)
+        if ext.lower() not in SUBTITLE_EXTS:
+            continue
+        folded = stem.casefold()
+        if folded == prefix or folded.startswith(prefix + "."):
+            matches.append({"fid": str(entry["fid"]), "original": name,
+                            "suffix": stem[len(video_stem):], "ext": ext})
+    return matches
+
+
+SUBTITLE_LANGUAGE_TOKENS = {
+    "zh", "zho", "chi", "chs", "cht", "zh-cn", "zh-tw", "zh-hans", "zh-hant",
+    "cn", "tw", "en", "eng", "es", "spa", "ja", "jpn", "ko", "kor", "fr", "fra",
+    "de", "deu", "it", "ita", "pt", "por", "ru", "rus", "ar", "ara", "th", "tha",
+    "vi", "vie", "id", "ind", "ms", "msa", "und"
+}
+
+
+def _filtered_subtitle_suffix(suffix, keep_language=True, keep_type=True):
+    """按点分段区分语言与类型后缀；未知段按类型处理，默认予以保留。"""
+    parts = [part for part in str(suffix or "").lstrip(".").split(".") if part]
+    kept = []
+    for part in parts:
+        is_language = part.casefold().replace("_", "-") in SUBTITLE_LANGUAGE_TOKENS
+        if (is_language and keep_language) or (not is_language and keep_type):
+            kept.append(part)
+    return ("." + ".".join(kept)) if kept else ""
+
+
+def _rename_sidecars(cookie, source_cid, original_video, new_video, target_cid=None,
+                     keep_language=True, keep_type=True):
+    """让字幕跟随视频重命名，并可一起移动；单个字幕失败不影响其它字幕。"""
+    new_stem = os.path.splitext(os.path.basename(str(new_video or "")))[0]
+    results = []
+    for sub in _sidecar_subtitles(cookie, source_cid, original_video):
+        suffix = _filtered_subtitle_suffix(sub["suffix"], keep_language, keep_type)
+        new_name = _safe_media_name(new_stem + suffix + sub["ext"])
+        try:
+            if not new_name or len(new_name) > 255:
+                raise ValueError("字幕目标文件名无效")
+            if new_name != sub["original"]:
+                _run_115_mutation(
+                    "重命名字幕",
+                    lambda: _115_json("https://webapi.115.com/files/batch_rename", cookie,
+                                      {"files_new_name[%s]" % sub["fid"]: new_name},
+                                      timeout=30, stage="重命名字幕"), retries=2)
+            if target_cid is not None:
+                _run_115_mutation(
+                    "移动字幕",
+                    lambda: _115_json("https://webapi.115.com/files/move", cookie,
+                                      {"fid[0]": sub["fid"], "pid": str(target_cid)},
+                                      timeout=30, stage="移动字幕"), retries=2)
+            results.append({"fid": sub["fid"], "state": 1, "original": sub["original"],
+                            "new_name": new_name, "target_cid": str(target_cid or "")})
+        except Exception as exc:
+            results.append({"fid": sub["fid"], "state": 0, "original": sub["original"],
+                            "new_name": new_name, "message": str(exc)[:140]})
+    return results
+
+
+def _scan_115_for_auto(config):
+    cookie = config["cookie"]
+    # 兼容旧单值字段 source_cid/source_path；新字段 source_cids/source_paths 为列表。
+    cids = config.get("source_cids")
+    paths = config.get("source_paths")
+    queue = []
+    if isinstance(cids, list):
+        # 空列表 = 用户未配置待整理目录，直接不扫描，绝不回落根目录。
+        if not cids:
+            return []
+        for index, cid in enumerate(cids):
+            path = ""
+            if isinstance(paths, list) and index < len(paths):
+                path = str(paths[index] or "")
+            queue.append((str(cid), path or "/"))
+    else:
+        queue.append((str(config.get("source_cid") or "0"),
+                      str(config.get("source_path") or "/")))
+    recursive = bool(config.get("recursive"))
+    minimum = max(0, int(config.get("min_size_mb") or 0)) * 1024 * 1024
+    found, visited, seen_fids = [], set(), set()
+    incremental_skipped = 0
+    while queue:
+        cid, path = queue.pop(0)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        for item in _list_115_dir(cookie, cid):
+            if item.get("fid") is not None and item.get("n"):
+                name = str(item["n"])
+                ext = os.path.splitext(name)[1].lower()
+                size = int(item.get("s") or item.get("size") or 0)
+                if ext not in VIDEO_EXTS:
+                    continue
+                if config.get("skip_dot", True) and name.startswith("."):
+                    continue
+                if ext == ".iso" and not config.get("allow_iso", True):
+                    continue
+                if ext == ".strm" and not config.get("allow_strm", True):
+                    continue
+                if ext == ".m2ts" and not config.get("allow_non_bluray_m2ts", False) and not re.search(
+                        r"(?:^|/)(?:bdmv)(?:/|$)|blu[- ._]?ray", path + "/" + name, re.I):
+                    continue
+                if minimum and ext != ".strm" and size and size < minimum:
+                    continue
+                if config.get("skip_sample", True) and re.search(r"(?:^|[ ._-])(sample|样片)(?:[ ._-]|$)", name, re.I):
+                    continue
+                fid = str(item["fid"])
+                if fid in seen_fids:
+                    continue
+                seen_fids.add(fid)
+                candidate = {"fid": fid, "name": name, "path": path, "size": size,
+                             "time": item.get("te") or item.get("t") or "",
+                             "source_cid": str(cid)}
+                if config.get("incremental", True) and _file_index_is_done(candidate):
+                    incremental_skipped += 1
+                    continue
+                found.append(candidate)
+                if len(found) >= 500:
+                    config["_incremental_skipped"] = incremental_skipped
+                    return found
+            elif recursive and item.get("cid") is not None and item.get("fid") is None:
+                subpath = (path.rstrip("/") + "/" + str(item.get("n") or item["cid"])) or "/"
+                queue.append((str(item["cid"]), subpath))
+    config["_incremental_skipped"] = incremental_skipped
+    return found
+
+
+def _prefetch_source_dirs(cookie, cids, workers=3):
+    """受控并发预读多个待整理根目录；结果写入本轮目录快照。"""
+    cids = list(dict.fromkeys(str(x) for x in (cids or []) if str(x)))
+    if len(cids) < 2:
+        return
+    cache = getattr(DIR_CACHE_LOCAL, "items", None)
+    if not isinstance(cache, dict):
+        return
+    def load(cid):
+        # 子线程没有 thread-local 缓存，返回结果后由主线程统一写入。
+        return cid, _list_115_dir(cookie, cid)
+    with ThreadPoolExecutor(max_workers=min(max(1, workers), 3)) as pool:
+        futures = [pool.submit(load, cid) for cid in cids]
+        for future in as_completed(futures):
+            cid, items = future.result()
+            cache[cid] = items
+
+
+FOLDER_CACHE_TTL = 86400  # 目录缓存 1 天；目标目录被删除/改动导致移动失败时会立即作废
+
+
+def _invalidate_folder_cache(cid):
+    try:
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            db.execute("DELETE FROM folder_cache WHERE cid=?", (str(cid),))
+            db.commit()
+    except Exception:
+        pass
+
+
+def _ensure_115_folder(cookie, parent_cid, name, fuzzy=False):
+    """确保父目录下存在目标文件夹，返回 (cid, 复用的已有文件夹名或 None)。
+
+    fuzzy=True 时（仅用于带 [tmdbid-ID] 的媒体库文件夹）：
+    先按完整名 casefold 精确匹配；若无标记的旧文件夹，再按“片名+年份”模糊匹配
+    （年份必须一致，防止 剧名(2011) 与 剧名(2024) 混淆）；都找不到才新建。
+    """
+    safe = _safe_media_name(name)[:100]
+    persistent_key = _cache_hash("folder-v1", parent_cid, safe.casefold(), bool(fuzzy))
+    cached = None
+    # 旧版用 "unittest" not in sys.modules 判断，在 Pyto 里 unittest 常被预先导入，
+    # 会导致持久缓存从不生效（诊断包里 folder_cache 恒为 0）；改为显式环境变量开关。
+    use_persistent_cache = (not os.environ.get("P115_NO_FOLDER_CACHE") and
+                            FILES_API_URL.rstrip("/") == "https://webapi.115.com/files")
+    if use_persistent_cache:
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            cached = db.execute("SELECT cid,name,updated_at FROM folder_cache WHERE cache_key=?", (persistent_key,)).fetchone()
+    if cached and time.time() - float(cached["updated_at"]) < FOLDER_CACHE_TTL:
+        return str(cached["cid"]), str(cached["name"] or safe)
+    existing = [item for item in _list_115_dir(cookie, parent_cid)
+                if item.get("fid") is None and item.get("cid") is not None]
+    for item in existing:
+        if str(item.get("n") or "").casefold() == safe.casefold():
+            if use_persistent_cache:
+                with ORGANIZER_LOCK, _organizer_db() as db:
+                    db.execute("INSERT OR REPLACE INTO folder_cache(cache_key,cid,name,updated_at) VALUES (?,?,?,?)",
+                               (persistent_key, str(item["cid"]), str(item.get("n") or safe), time.time()))
+                    db.commit()
+            return str(item["cid"]), str(item.get("n") or safe)
+    if fuzzy and _extract_tmdb_id(safe):
+        want_title, want_year = _parse_folder_title_year(safe)
+        for item in existing:
+            old_name = str(item.get("n") or "")
+            if _extract_tmdb_id(old_name):
+                continue  # 带标记的文件夹只接受完整名精确匹配
+            old_title, old_year = _parse_folder_title_year(old_name)
+            if (old_year and want_year and old_year == want_year and
+                    old_title.casefold() == want_title.casefold()):
+                if use_persistent_cache:
+                    with ORGANIZER_LOCK, _organizer_db() as db:
+                        db.execute("INSERT OR REPLACE INTO folder_cache(cache_key,cid,name,updated_at) VALUES (?,?,?,?)",
+                                   (persistent_key, str(item["cid"]), old_name, time.time()))
+                        db.commit()
+                return str(item["cid"]), old_name
+    def _create_dir():
+        return _115_json("https://webapi.115.com/files/add", cookie,
+                         {"pid": str(parent_cid), "cname": safe}, timeout=30,
+                         stage="创建目录 %s" % safe)
+
+    def _verify_dir():
+        # 握手超时可能发生在响应回程，目录其实已建好：复核父目录避免重复创建
+        for existing_item in _list_115_dir(cookie, parent_cid, use_cache=False):
+            if str(existing_item.get("n") or "") == safe and existing_item.get("cid"):
+                _verify_dir.cid = str(existing_item["cid"])
+                return True
+        return False
+
+    _verify_dir.cid = ""
+    DIR_CACHE_LOCAL.verified = {}
+    result = _run_115_mutation("创建目录 %s" % safe, _create_dir, _verify_dir, retries=2)
+    cid = result.get("cid") or (result.get("data") or {}).get("cid") or _verify_dir.cid
+    if cid is None or cid == "":
+        raise ValueError("新建目录后未返回 cid")
+    if use_persistent_cache:
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            db.execute("INSERT OR REPLACE INTO folder_cache(cache_key,cid,name,updated_at) VALUES (?,?,?,?)",
+                       (persistent_key, str(cid), safe, time.time()))
+            db.commit()
+    return str(cid), None
+
+
+def _folder_stat(cookie, cid):
+    """列举目录第一页；仅在响应明确证明无内容时才判空。"""
+    qs = urlencode({"aid": 1, "cid": str(cid), "limit": 1, "offset": 0,
+                    "show_dir": 1, "count_folders": 1, "cur": 1, "format": "json"})
+    data = _115_json(FILES_API_URL + "?" + qs, cookie)
+    payload = data.get("data")
+    nested = payload if isinstance(payload, dict) else {}
+    entries = payload if isinstance(payload, list) else None
+    if entries is None:
+        for key in ("data", "list", "items", "files"):
+            if isinstance(nested.get(key), list):
+                entries = nested.get(key)
+                break
+    trail = data.get("path") if isinstance(data.get("path"), list) else nested.get("path")
+    trail = trail if isinstance(trail, list) else []
+    names = [str(node.get("name") or "") for node in trail]
+    name = names[-1] if names else ""
+    parent = str(trail[-2].get("cid") or "") if len(trail) >= 2 else ""
+    full_path = "/" + "/".join(x for x in names if x)
+    total_counts = []
+    split_counts = []
+    for source in (data, nested):
+        for key in ("count", "total"):
+            value = source.get(key) if isinstance(source, dict) else None
+            if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
+                total_counts.append(int(value))
+        if isinstance(source, dict):
+            file_value = source.get("file_count", source.get("fileCount"))
+            folder_value = source.get("folder_count", source.get("folderCount"))
+            if all(isinstance(value, (int, float)) or
+                   (isinstance(value, str) and value.isdigit())
+                   for value in (file_value, folder_value)):
+                split_counts.append(int(file_value) + int(folder_value))
+    if entries:
+        empty = False
+    elif total_counts:
+        empty = max(total_counts) == 0
+    elif split_counts:
+        empty = max(split_counts) == 0
+    elif entries == []:
+        # 兼容旧接口的纯列表返回，但没有明确列表时绝不冒险删除。
+        empty = True
+    else:
+        raise ValueError("115 目录响应缺少文件列表，已停止清理以避免误删")
+    return (empty, name, parent, full_path)
+
+
+def _trash_115_entries(cookie, cids):
+    """移入回收站（rb/delete，可恢复）；cids 为文件或文件夹 id。"""
+    form = {"ignore_warn": "1"}
+    for i, cid in enumerate(cids):
+        form["fid[%d]" % i] = str(cid)
+    _115_json("https://webapi.115.com/rb/delete", cookie, form, timeout=30)
+
+
+def _cleanup_empty_source_dirs(cookie, source_cids, protected_cids):
+    """整理完成后把腾空的旧文件夹移入回收站，并自下而上清理同样腾空的祖先目录。
+    只删完全为空的目录；受保护目录（待整理目录根、媒体库根）与根目录永不删除。
+    单个目录失败只记为失败项，不影响其它目录和整理结果本身。"""
+    protected = {str(c).strip() for c in (protected_cids or []) if str(c).strip()}
+    protected.add("0")
+    results, seen = [], set()
+    queue = [str(c) for c in (source_cids or []) if re.fullmatch(r"\d{1,20}", str(c or ""))]
+    while queue:
+        cid = queue.pop(0)
+        if cid in seen or cid in protected:
+            continue
+        seen.add(cid)
+        name, full_path = cid, "/" + cid
+        try:
+            empty, name, parent, full_path = _folder_stat(cookie, cid)
+            if not empty:
+                continue  # 仍有其它文件/子目录：保留，也不再向上清理
+            # 移动完成后 115 的目录列表可能短暂延迟；删除前再次确认。
+            time.sleep(0.8)
+            empty, name, parent, full_path = _folder_stat(cookie, cid)
+            if not empty:
+                _record_diagnostic("info", "cleanup", "目录仍有内容，已跳过清理",
+                                   {"cid": cid, "path": full_path})
+                continue
+            try:
+                _trash_115_entries(cookie, [cid])
+            except Exception:
+                # 删除端比列表端更新更快时，会拒绝删除非空目录；复查后按实际状态处理。
+                time.sleep(0.5)
+                empty_now, name, parent, full_path = _folder_stat(cookie, cid)
+                if not empty_now:
+                    _record_diagnostic("info", "cleanup", "目录已恢复为非空，已保留",
+                                       {"cid": cid, "path": full_path})
+                    continue
+                raise
+            results.append({"cid": cid, "name": name or cid, "path": full_path, "state": 1})
+            if parent:
+                queue.append(parent)  # 子目录删完再判父目录是否也腾空
+        except Exception as exc:
+            results.append({"cid": cid, "name": name, "path": full_path,
+                            "state": 0, "message": str(exc)[:140]})
+    return results
+
+
+def _ensure_path(cookie, path):
+    """按绝对路径逐级确保文件夹存在（撤销时重建已清理的旧目录），返回末级 cid。"""
+    cid = "0"
+    for segment in [s for s in str(path or "").split("/") if s]:
+        cid, _existing = _ensure_115_folder(cookie, cid, segment)
+    return cid
+
+
+# ---- 整理撤销日志：只记录操作明细（不含 cookie），最多保留最近 20 批 ----
+UNDO_LOG_PATH = os.path.join(BASE_DIR, "undo_log.json")
+UNDO_LOG_LIMIT = 20
+UNDO_LOCK = threading.Lock()
+
+
+def _read_undo_log():
+    try:
+        with open(UNDO_LOG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _append_undo_batch(items, deleted_dirs=None, created_dirs=None):
+    """items: [{fid, original, new_name, source_cid, target_cid}]，返回批次 id。
+    deleted_dirs: 整理后已移入回收站的空目录 [{cid, path, name}]，供撤销时按需重建。"""
+    if not items:
+        return ""
+    batch = {"batch_id": secrets.token_hex(8), "time": time.time(), "items": items,
+             "deleted_dirs": deleted_dirs or [], "created_dirs": created_dirs or []}
+    with UNDO_LOCK:
+        batches = _read_undo_log()
+        batches.append(batch)
+        batches = batches[-UNDO_LOG_LIMIT:]
+        try:
+            tmp_path = UNDO_LOG_PATH + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(batches, fh, ensure_ascii=False)
+            os.replace(tmp_path, UNDO_LOG_PATH)
+        except OSError:
+            return ""
+    return batch["batch_id"]
+
+
+def undo_tmdb_batch(cookie, batch_id=""):
+    """撤销一批整理：逐项移回来源目录并改回原名；失败项跳过并汇总。"""
+    with UNDO_LOCK:
+        batches = _read_undo_log()
+        if not batches:
+            raise ValueError("没有可撤销的整理记录")
+        batch = None
+        if batch_id:
+            for candidate in batches:
+                if str(candidate.get("batch_id")) == batch_id:
+                    batch = candidate
+                    break
+            if batch is None:
+                raise ValueError("未找到该批次的整理记录（可能已撤销）")
+        else:
+            batch = batches[-1]
+    details = []
+    # 整理时被清理进回收站的空目录：撤销移回失败时按记录路径原地重建后重试一次。
+    deleted_dirs = {str(d.get("cid") or ""): d for d in (batch.get("deleted_dirs") or [])}
+    repaired = {}
+    for entry in batch.get("items") or []:
+        fid = str((entry or {}).get("fid") or "")
+        source_cid = str((entry or {}).get("source_cid") or "")
+        original = str((entry or {}).get("original") or "")
+        new_name = str((entry or {}).get("new_name") or "")
+        try:
+            if not re.fullmatch(r"\d{1,20}", fid) or not re.fullmatch(r"\d{1,20}", source_cid):
+                raise ValueError("记录缺少文件 id 或来源目录，无法撤销")
+            try:
+                _115_json("https://webapi.115.com/files/move", cookie,
+                          {"fid[0]": fid, "pid": repaired.get(source_cid, source_cid)}, timeout=30)
+            except Exception:
+                repair = deleted_dirs.get(source_cid)
+                if not repair or source_cid in repaired:
+                    raise
+                repaired[source_cid] = _ensure_path(cookie, repair.get("path"))
+                _115_json("https://webapi.115.com/files/move", cookie,
+                          {"fid[0]": fid, "pid": repaired[source_cid]}, timeout=30)
+            if original and new_name and original != new_name:
+                _115_json("https://webapi.115.com/files/batch_rename", cookie,
+                          {"files_new_name[%s]" % fid: original}, timeout=30)
+            details.append({"fid": fid, "state": 1, "name": original or new_name})
+        except Exception as exc:
+            details.append({"fid": fid, "state": 0, "name": new_name or original,
+                            "message": str(exc)[:140]})
+    # 文件全部移回后，自内向外删除本批整理时创建且现已为空的目录。
+    # 若目录中仍有其它文件则保留，绝不强制删除用户内容。
+    folder_details = []
+    created_dirs = sorted(batch.get("created_dirs") or [],
+                          key=lambda d: int((d or {}).get("depth") or 0), reverse=True)
+    for folder in created_dirs:
+        cid = str((folder or {}).get("cid") or "")
+        name = str((folder or {}).get("name") or cid)
+        try:
+            if not re.fullmatch(r"\d{1,20}", cid):
+                raise ValueError("目录 ID 无效")
+            empty, actual_name, _parent, _path = _folder_stat(cookie, cid)
+            if not empty:
+                raise ValueError("文件夹中仍有其它内容，已安全保留")
+            _trash_115_entries(cookie, [cid])
+            folder_details.append({"cid": cid, "name": actual_name or name, "state": 1})
+        except Exception as exc:
+            folder_details.append({"cid": cid, "name": name, "state": 0,
+                                   "message": str(exc)[:140]})
+    # 回滚完成后才更新日志：全部成功则移除该批；有失败则只保留失败项供重试。
+    with UNDO_LOCK:
+        batches = _read_undo_log()
+        kept = []
+        for candidate in batches:
+            if candidate is batch or str(candidate.get("batch_id")) == str(batch.get("batch_id")):
+                failed_items = [entry for entry, d in zip(batch.get("items") or [], details)
+                                if not d["state"]]
+                failed_dirs = [folder for folder, detail in zip(created_dirs, folder_details)
+                               if not detail["state"]]
+                if failed_items or failed_dirs:
+                    candidate["items"] = failed_items
+                    candidate["created_dirs"] = failed_dirs
+                    kept.append(candidate)
+            else:
+                kept.append(candidate)
+        try:
+            tmp_path = UNDO_LOG_PATH + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(kept, fh, ensure_ascii=False)
+            os.replace(tmp_path, UNDO_LOG_PATH)
+        except OSError:
+            pass
+    return {"state": 1, "batch_id": batch.get("batch_id"), "time": batch.get("time"),
+            "details": details,
+            "success": sum(1 for d in details if d["state"]),
+            "failed": sum(1 for d in details if not d["state"]),
+            "folder_details": folder_details,
+            "folders_removed": sum(1 for d in folder_details if d["state"]),
+            "folders_failed": sum(1 for d in folder_details if not d["state"])}
+
+
+def _organize_cancelled():
+    """当前正在执行的整理任务（定时/手动立即扫描/目录体积监听触发，三者共用
+    AUTO_JOB["running"]）是否被用户请求取消。供 organize_tmdb_items 和
+    _run_auto_job_core 在各个阶段之间检查，做到"随时可以取消"，而不是只能
+    等它自己跑完。"""
+    with AUTO_LOCK:
+        return bool(AUTO_JOB.get("cancel_requested"))
+
+
+def _cancelled_result(message="任务已取消"):
+    return {"state": 0, "cancelled": True, "success": 0, "failed": 0, "message": message}
+
+
+def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
+                        movie_folder_template=DEFAULT_MEDIA_FOLDER_TEMPLATE,
+                        tv_folder_template=DEFAULT_MEDIA_FOLDER_TEMPLATE,
+                        season_folder_template=DEFAULT_SEASON_FOLDER_TEMPLATE,
+                        include_subtitles=False, keep_cids=None,
+                        subtitle_keep_language=True, subtitle_keep_type=True,
+                        failure_source="manual", record_failures=True,
+                        retry_failure_id="", workers=2, cancel_check=None,
+                        retry_failure_ids=None):
+    items = items[:500]
+    _org_started = time.monotonic()
+    _req_before = (_REQ_STATS["count"], _REQ_STATS["wait"])
+    retry_failure_ids = retry_failure_ids or {}
+
+    def _failure_id_for(item):
+        mapped = retry_failure_ids.get(str(item.get("fid") or ""))
+        return mapped or (retry_failure_id if len(items) == 1 else "")
+    results = [None] * len(items)
+    folder_cache = {}
+    # 同一来源目录常有大量剧集：每个目录只实时列举一次，避免逐文件重复扫描。
+    location_cache = {}
+    def locate_cached(fid, cids):
+        for cid in dict.fromkeys(str(x or "") for x in cids if str(x or "")):
+            if cid not in location_cache:
+                location_cache[cid] = {
+                    str(x.get("fid")): str(x.get("n") or x.get("name") or "")
+                    for x in _list_115_dir(cookie, cid, use_cache=True)
+                    if x.get("fid") is not None}
+            if fid in location_cache[cid]:
+                return {"cid": cid, "name": location_cache[cid][fid]}
+        return None
+    undo_items = []
+    created_dirs = {}
+    moved_source_cids = set()  # 成功移出的来源目录，整理完成后做空目录清理
+    failure_context = {
+        "movie_cid": str(movie_cid or ""), "tv_cid": str(tv_cid or ""),
+        "anime_cid": str(anime_cid or ""),
+        "movie_folder_template": movie_folder_template,
+        "tv_folder_template": tv_folder_template,
+        "season_folder_template": season_folder_template,
+        "include_subtitles": bool(include_subtitles),
+        "subtitle_keep_language": bool(subtitle_keep_language),
+        "subtitle_keep_type": bool(subtitle_keep_type),
+        "keep_cids": list(keep_cids or [])[:50]
+    }
+
+    # ---------- 第一阶段：顺序解析目标目录、核对文件当前位置 ----------
+    # folder_cache/location_cache 不是线程安全的，但这一阶段大量命中缓存、开销很小；
+    # 真正慢的是第二阶段对 115 的改名/移动请求，所以只把那部分改成并发执行。
+    plans = []
+    for idx, item in enumerate(items):
+        fid = str(item.get("fid") or "")
+        if cancel_check and cancel_check():
+            results[idx] = {"fid": fid, "state": 0, "message": "已取消，未执行", "cancelled": True}
+            continue
+        try:
+            if not re.fullmatch(r"\d{1,20}", fid) or item.get("media_type") not in ("movie", "tv", "anime"):
+                raise ValueError("无效整理项目")
+            original = str(item.get("original") or "")
+            named_only = bool(item.get("named"))  # 已规范项默认只移动不改名
+            new_name = str(item.get("new_name") or "") or original
+            old_ext = os.path.splitext(original)[1].lower()
+            new_ext = os.path.splitext(new_name)[1].lower()
+            if _safe_media_name(new_name) != new_name or new_ext not in VIDEO_EXTS or old_ext != new_ext:
+                raise ValueError("目标文件名无效")
+            moved_only = named_only and new_name == original
+            # 自定义分类规则目录优先于默认三库分类。
+            rule_cid = str((item.get("rule_dir") or {}).get("cid") or "")
+            if re.fullmatch(r"\d{1,20}", rule_cid):
+                base_cid = rule_cid
+            elif item["media_type"] == "movie":
+                base_cid = str(movie_cid)
+            elif item["media_type"] == "anime" and anime_cid:
+                base_cid = str(anime_cid)
+            else:
+                base_cid = str(tv_cid)
+            title = str(item.get("matched_title") or "未知影片")
+            year = str(item.get("year") or "")
+            tmdb_id = str(item.get("tmdb_id") or "")
+            folder_values = {"title": title, "original_title": item.get("original_title") or title, "year": year,
+                             "tmdb_id": tmdb_id, "season": item.get("season") or 0,
+                             "episode": item.get("episode") or 0,
+                             "episode_title": item.get("episode_title") or "", "original": title}
+            folder_template = (movie_folder_template if item["media_type"] == "movie"
+                               else tv_folder_template)
+            library_name = _render_name_template(folder_template, folder_values)
+            key = (base_cid, library_name.casefold())
+            cached = folder_cache.get(key)
+            if not cached:
+                merged_with = None
+                target_cid, merged_with = _ensure_115_folder(
+                    cookie, base_cid, library_name, fuzzy=bool(tmdb_id))
+                cached = (target_cid, merged_with)
+                folder_cache[key] = cached
+            target_cid, merged_with = cached
+            folder_events = [{"kind": "media_folder", "created": not bool(merged_with),
+                              "name": merged_with or library_name, "cid": target_cid}]
+            if not merged_with:
+                created_dirs[str(target_cid)] = {"cid": str(target_cid), "name": library_name, "depth": 1}
+            season_name = ""
+            if item["media_type"] in ("tv", "anime"):
+                season_name = _render_name_template(season_folder_template, folder_values)
+                skey = (target_cid, season_name.casefold())
+                if skey not in folder_cache:
+                    folder_cache[skey] = _ensure_115_folder(cookie, target_cid, season_name)
+                season_cid, existing_season = folder_cache[skey]
+                folder_events.append({"kind": "season_folder", "created": not bool(existing_season),
+                                      "name": existing_season or season_name, "cid": season_cid})
+                if not existing_season:
+                    created_dirs[str(season_cid)] = {"cid": str(season_cid), "name": season_name, "depth": 2}
+                target_cid = season_cid
+            source_cid = str(item.get("source_cid") or "")
+            # 普通新任务先查扫描阶段已经缓存的来源目录；只有来源中不存在时
+            # 才读取目标目录（用于恢复响应中断但实际已移动的项目）。
+            current = locate_cached(fid, [source_cid, target_cid])
+            if not current:
+                raise ValueError("核对文件状态失败：在来源目录和目标目录中均未找到文件")
+            plans.append({
+                "idx": idx, "item": item, "fid": fid, "original": original,
+                "new_name": new_name, "moved_only": moved_only, "target_cid": target_cid,
+                "merged_with": merged_with, "library_name": library_name,
+                "season_name": season_name, "source_cid": source_cid,
+                "current_name": current.get("name"), "current_cid": current.get("cid"),
+                "folder_events": folder_events,
+            })
+        except Exception as exc:
+            failure_id = ""
+            if record_failures:
+                failure_id = _save_failure_record(
+                    item, "organize", str(exc), failure_source, failure_context,
+                    _failure_id_for(item))
+            results[idx] = {"fid": fid, "state": 0, "message": str(exc)[:300],
+                            "failure_id": failure_id}
+    _phase1_seconds = time.monotonic() - _org_started
+
+    # ---------- 第二阶段：并发执行改名/移动（真正耗时的 115 网络请求） ----------
+    def execute_plan(plan):
+        fid, target_cid, source_cid = plan["fid"], plan["target_cid"], plan["source_cid"]
+        new_name, original = plan["new_name"], plan["original"]
+        if new_name != original and plan["current_name"] != new_name:
+            _run_115_mutation(
+                "重命名视频",
+                lambda: _115_json("https://webapi.115.com/files/batch_rename", cookie,
+                                  {"files_new_name[%s]" % fid: new_name}, timeout=30,
+                                  stage="重命名视频"),
+                verify=lambda: ((_locate_115_file(cookie, fid, [target_cid, source_cid]) or {})
+                                .get("name") == new_name), retries=2)
+        if plan["current_cid"] != str(target_cid):
+            _run_115_mutation(
+                "移动视频",
+                lambda: _115_json("https://webapi.115.com/files/move", cookie,
+                                  {"fid[0]": fid, "pid": target_cid}, timeout=30,
+                                  stage="移动视频"),
+                verify=lambda: ((_locate_115_file(cookie, fid, [target_cid]) or {})
+                                .get("cid") == str(target_cid)), retries=2)
+        return (_rename_sidecars(cookie, source_cid, original, new_name, target_cid,
+                                  subtitle_keep_language, subtitle_keep_type)
+                if include_subtitles else [])
+
+    if plans and cancel_check and cancel_check():
+        # 还没进入第二阶段（真正发请求）之前就已经被取消，一个请求都不用发。
+        for plan in plans:
+            results[plan["idx"]] = {"fid": plan["fid"], "state": 0,
+                                    "message": "已取消，未执行", "cancelled": True}
+        plans = []
+    if plans:
+        cancel_issued = False
+        with ThreadPoolExecutor(max_workers=min(max(1, int(workers or 1)), 4)) as pool:
+            future_map = {pool.submit(execute_plan, plan): plan for plan in plans}
+            for future in as_completed(future_map):
+                # 每完成一个就检查一次是否被取消；一旦发现，把还没真正开始
+                # 执行的任务尽量撤掉（未提交给线程的会直接取消成功），已经在
+                # 跑的那一两个请求让它自然跑完，不强行中断网络请求本身。
+                if not cancel_issued and cancel_check and cancel_check():
+                    cancel_issued = True
+                    for other in future_map:
+                        if other is not future:
+                            other.cancel()
+                plan = future_map[future]
+                idx, item, fid = plan["idx"], plan["item"], plan["fid"]
+                source_cid, target_cid = plan["source_cid"], plan["target_cid"]
+                if future.cancelled():
+                    results[idx] = {"fid": fid, "state": 0, "message": "已取消，未执行", "cancelled": True}
+                    continue
+                try:
+                    subtitle_results = future.result()
+                except Exception as exc:
+                    failure_id = ""
+                    _invalidate_folder_cache(target_cid)
+                    if record_failures:
+                        failure_id = _save_failure_record(
+                            item, "organize", str(exc), failure_source, failure_context,
+                            _failure_id_for(item))
+                    results[idx] = {"fid": fid, "state": 0, "message": str(exc)[:300],
+                                    "failure_id": failure_id}
+                    continue
+                if re.fullmatch(r"\d{1,20}", source_cid):
+                    moved_source_cids.add(source_cid)
+                    undo_items.append({"fid": fid, "original": plan["original"],
+                                       "new_name": plan["new_name"],
+                                       "source_cid": source_cid, "target_cid": target_cid})
+                    for sub_result in subtitle_results:
+                        if sub_result.get("state"):
+                            undo_items.append({"fid": sub_result["fid"],
+                                               "original": sub_result["original"],
+                                               "new_name": sub_result["new_name"],
+                                               "source_cid": source_cid, "target_cid": target_cid})
+                results[idx] = {"fid": fid, "state": 1, "new_name": plan["new_name"],
+                                "target_cid": target_cid, "moved_only": plan["moved_only"],
+                                "merged": plan["merged_with"] or "", "media_type": item["media_type"],
+                                "original": plan["original"], "source_path": str(item.get("path") or "/"),
+                                "folder_events": plan["folder_events"],
+                                "subtitle_results": subtitle_results,
+                                "destination_relative": "/".join(
+                                    [x for x in [plan["merged_with"] or plan["library_name"],
+                                                 plan["season_name"], plan["new_name"]] if x])}
+                _resolved_id = _failure_id_for(item)
+                if _resolved_id:
+                    _resolve_failure(_resolved_id)
+
+    _phase2_seconds = time.monotonic() - _org_started - _phase1_seconds
+
+    # 理论上每个下标都会被第一或第二阶段填充；留一道保险，避免异常路径留空。
+    results = [r for r in results if r is not None]
+    # 整理完成：把腾空的旧文件夹移入回收站（含同样腾空的祖先目录）。
+    # 保护待整理目录根与媒体库根；清理失败不影响整理结果。
+    cleanup = []
+    if moved_source_cids:
+        protected = [movie_cid, tv_cid, anime_cid or ""] + list(keep_cids or [])
+        cleanup = _cleanup_empty_source_dirs(cookie, sorted(moved_source_cids), protected)
+    deleted_dirs = [{"cid": c["cid"], "path": c["path"], "name": c["name"]}
+                    for c in cleanup if c.get("state")]
+    batch_id = _append_undo_batch(undo_items, deleted_dirs, list(created_dirs.values()))
+    cancelled_count = sum(1 for x in results if x.get("cancelled"))
+    _record_diagnostic("info", "organize_timing", "整理耗时统计", {
+        "items": len(items), "locate_folders_s": round(_phase1_seconds, 1),
+        "rename_move_s": round(_phase2_seconds, 1),
+        "cleanup_s": round(time.monotonic() - _org_started - _phase1_seconds - _phase2_seconds, 1),
+        "total_s": round(time.monotonic() - _org_started, 1),
+        "requests_115": _REQ_STATS["count"] - _req_before[0],
+        "throttle_wait_s": round(_REQ_STATS["wait"] - _req_before[1], 1)})
+    return {"state": 1, "results": results, "batch_id": batch_id,
+            "cleanup": cleanup,
+            "success": sum(1 for x in results if x["state"]),
+            "failed": sum(1 for x in results if not x["state"]),
+            "cancelled_count": cancelled_count,
+            "cancelled": cancelled_count > 0 and cancelled_count >= len(results)}
+
+
+def _run_auto_job_core(config, task_title="智能托管任务"):
+    task_key = str(config.get("_task_key") or "")
+    # 定时任务只改“开始/完成/失败”的任务名称；阶段进度标题保持原样。
+    progress_title = ("定时自动整理进行中" if task_title == "定时整理任务" else
+                      (task_title[:-2] + "进行中" if task_title.endswith("任务") else task_title + "进行中"))
+    files = config.get("_resume_files") or _scan_115_for_auto(config)
+    if task_key:
+        _checkpoint_save(task_key, "scanned", {"files": files})
+    if not files:
+        return {"state": 1, "scanned": 0, "success": 0, "failed": 0,
+                "no_task": True, "message": "没有待整理视频"}
+    if _organize_cancelled():
+        return _cancelled_result("任务已取消（扫描刚完成，还没开始识别）")
+    _notify_quietly(config, task_title + "开始", "发现 %d 个待分析视频，正在生成识别结果。" % len(files), "start")
+    _notify_quietly(config, progress_title,
+                    "目录扫描已完成，发现 %d 个待分析视频。\n进度：30%%" % len(files), "progress")
+    request = dict(config)
+    request["files"] = files
+    request["skip_named"] = True
+    preview = config.get("_resume_preview") or build_tmdb_proposals(request)
+    if task_key:
+        _checkpoint_save(task_key, "recognized", {"files": files, "preview": preview})
+    _notify_quietly(config, progress_title,
+                    "TMDB 识别已完成，共生成 %d 个匹配结果。\n正在筛选可自动执行项目。\n进度：60%%" %
+                    len(preview.get("items") or []), "progress")
+    threshold = float(config.get("confidence") or 0.75)
+    # named/unchanged 项无需改名，但识别成功后仍参与分类移动；
+    # 带信息不符警告（疑似标错 ID/年份）的 named 项不自动移动，需人工确认。
+    ready = [x for x in preview["items"] if x["status"] in ("ready", "named", "unchanged")
+             and not x["low_confidence"] and not x.get("warning")
+             and float(x.get("confidence") or 0) >= threshold]
+    if task_key:
+        _checkpoint_save(task_key, "planned", {"files": files, "preview": preview,
+                                                "ready_count": len(ready)})
+    if _organize_cancelled():
+        return _cancelled_result("任务已取消（识别刚完成，还没开始移动/改名）")
+    rename_enabled = config.get("rename_enabled") is not False
+    move_enabled = config.get("move_enabled") is not False
+    if move_enabled:
+        check = _target_conflict_check(config.get("cookie") or "", ready, config, source="auto")
+        if check.get("target_check_error") or check.get("target_conflicts"):
+            conflicts = check.get("target_conflicts") or []
+            summary = check.get("target_check_error") or "\n".join(
+                "%s → %s" % (x.get("source_path", "") + "/" + x.get("source_name", ""),
+                              x.get("target_path", "") + "/" + x.get("target_name", ""))
+                for x in conflicts[:15])
+            message = "发现目标目录已有重复资源，自动整理已暂停。\n" + summary[:2500]
+            _notify_quietly(config, "发现目标目录已有重复资源，自动整理已暂停", message, "attention")
+            blocked = {"state": 1, "success": 0, "failed": len(ready), "moved": 0,
+                       "conflict_pause": True, "target_check_run_id": check.get("target_check_run_id"),
+                       "target_check_error": check.get("target_check_error", ""),
+                       "target_conflicts": conflicts, "message": message}
+            if task_key:
+                _checkpoint_save(task_key, "target_conflict_paused", {"files": files,
+                    "preview": preview, "check": check})
+            return blocked
+        organize_items = []
+        for item in ready:
+            copied = dict(item)
+            if not rename_enabled:
+                copied["new_name"] = copied["original"]
+                copied["named"] = True
+            organize_items.append(copied)
+        _notify_quietly(config, progress_title,
+                        "已筛选出 %d 个可执行项目，正在重命名、整理字幕和分类移动。\n进度：75%%" %
+                        len(organize_items), "progress")
+        result = organize_tmdb_items(
+            config["cookie"], organize_items, config["movie_cid"], config["tv_cid"],
+            config.get("anime_cid"),
+            config.get("movie_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+            config.get("tv_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+            config.get("season_folder_template") or DEFAULT_SEASON_FOLDER_TEMPLATE,
+            config.get("include_subtitles") is not False,
+            keep_cids=config.get("source_cids"),
+            subtitle_keep_language=config.get("subtitle_keep_language") is not False,
+            subtitle_keep_type=config.get("subtitle_keep_type") is not False,
+            failure_source="auto", cancel_check=_organize_cancelled)
+        result["moved"] = int(result.get("success") or 0)
+        result["renamed"] = sum(1 for x in organize_items
+                                if rename_enabled and not x.get("named")
+                                and x.get("new_name") != x.get("original"))
+    else:
+        details = []
+        _notify_quietly(config, progress_title,
+                        "已筛选出 %d 个可执行项目，正在批量重命名。\n进度：75%%" % len(ready),
+                        "progress")
+        rename_entries = [{"fid": str(item.get("fid") or ""),
+                           "original": str(item.get("original") or ""),
+                           "new_name": str(item.get("new_name") or "")}
+                          for item in ready if rename_enabled and not item.get("named")]
+        try:
+            _batch_rename_115(config["cookie"], rename_entries)
+            batch_error = ""
+        except Exception as exc:
+            batch_error = str(exc)[:140]
+        cancelled_rename_count = 0
+        for item in ready:
+            fid, original = str(item.get("fid") or ""), str(item.get("original") or "")
+            new_name = str(item.get("new_name") or "")
+            if _organize_cancelled():
+                cancelled_rename_count += 1
+                continue
+            try:
+                if not rename_enabled or item.get("named") or not new_name or new_name == original:
+                    continue
+                if not re.fullmatch(r"\d{1,20}", fid):
+                    raise ValueError("无效文件 id")
+                if batch_error:
+                    raise ValueError(batch_error)
+                subtitle_results = (_rename_sidecars(
+                    config["cookie"], str(item.get("source_cid") or ""), original, new_name, None,
+                    config.get("subtitle_keep_language") is not False,
+                    config.get("subtitle_keep_type") is not False)
+                    if config.get("include_subtitles") is not False else [])
+                details.append({"fid": fid, "state": 1, "new_name": new_name,
+                                "original": original, "source_path": str(item.get("path") or "/"),
+                                "media_type": item.get("media_type") or "",
+                                "subtitle_results": subtitle_results})
+            except Exception as exc:
+                failure_id = _save_failure_record(
+                    item, "rename", str(exc), "auto",
+                    {"include_subtitles": config.get("include_subtitles") is not False,
+                     "subtitle_keep_language": config.get("subtitle_keep_language") is not False,
+                     "subtitle_keep_type": config.get("subtitle_keep_type") is not False})
+                details.append({"fid": fid, "state": 0, "message": str(exc)[:300],
+                                "failure_id": failure_id})
+        result = {"state": 1, "results": details,
+                  "success": sum(1 for x in details if x["state"]),
+                  "failed": sum(1 for x in details if not x["state"]),
+                  "renamed": sum(1 for x in details if x["state"]), "moved": 0,
+                  "cancelled_count": cancelled_rename_count,
+                  "cancelled": bool(ready) and cancelled_rename_count == len(ready)}
+    result = _auto_retry_network_failures(config, result)
+    named_failed = sum(1 for x in preview["items"]
+                       if x.get("named") and x["status"] == "error")
+    result.update({"scanned": len(files), "recognized": len(preview["items"]),
+                   "eligible": len(ready), "named_failed": named_failed})
+    attention = [x for x in preview["items"] if x.get("low_confidence") or x.get("warning")]
+    attention_context = {
+        "movie_cid": config.get("movie_cid"), "tv_cid": config.get("tv_cid"),
+        "anime_cid": config.get("anime_cid"),
+        "movie_folder_template": config.get("movie_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+        "tv_folder_template": config.get("tv_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+        "season_folder_template": config.get("season_folder_template") or DEFAULT_SEASON_FOLDER_TEMPLATE,
+        "include_subtitles": config.get("include_subtitles") is not False,
+        "subtitle_keep_language": config.get("subtitle_keep_language") is not False,
+        "subtitle_keep_type": config.get("subtitle_keep_type") is not False,
+        "keep_cids": config.get("source_cids") or [],
+        "rename_enabled": rename_enabled, "move_enabled": move_enabled
+    }
+    _save_attention_records(attention, "auto", attention_context)
+    result["attention_count"] = len(attention)
+    result["attention_items"] = [{"name": x.get("original") or "未知文件",
+                                  "reason": x.get("warning") or "匹配度不足，需要人工选择",
+                                  "candidates": (x.get("candidates") or [])[:3]}
+                                 for x in attention[:20]]
+    for entry in result.get("results") or []:
+        if not entry.get("destination_relative"):
+            continue
+        media_type = entry.get("media_type")
+        base_path = (config.get("movie_path") if media_type == "movie" else
+                     (config.get("anime_path") or config.get("tv_path")
+                      if media_type == "anime" else config.get("tv_path")))
+        if base_path:
+            entry["destination_path"] = str(base_path).rstrip("/") + "/" + str(
+                entry.get("destination_relative") or "").lstrip("/")
+    # 本批自动任务处理完毕：通知媒体库增量扫描新入库目录
+    media_refresh_after_batch(result, {
+        "movie_path": config.get("movie_path") or "", "tv_path": config.get("tv_path") or "",
+        "anime_path": config.get("anime_path") or ""}, "智能托管")
+    success_map = {str(x.get("fid")): x for x in result.get("results") or [] if x.get("state")}
+    for fid in success_map:
+        _resolve_failure(_cache_hash("attention", fid)[:16])
+    indexed = []
+    for source in files:
+        done = success_map.get(str(source.get("fid")))
+        if not done:
+            continue
+        current = dict(source)
+        current["name"] = done.get("new_name") or current.get("name")
+        indexed.append(current)
+    _file_index_mark(indexed, "done")
+    result["incremental_skipped"] = int(config.get("_incremental_skipped") or 0)
+    return result
+
+
+def _run_auto_job(config, task_title="智能托管任务"):
+    """带目录级缓存与断点续传的自动整理入口。"""
+    config = dict(config or {})
+    public_config = {k: v for k, v in config.items()
+                     if k not in ("cookie", "tmdb_token", "notify", "client_time_ms") and not k.startswith("_")}
+    task_key = _cache_hash("auto-task-v1", _stable_json(public_config))
+    config["_task_key"] = task_key
+    checkpoint = _checkpoint_load(task_key)
+    if checkpoint:
+        payload = checkpoint.get("payload") or {}
+        if checkpoint.get("phase") in ("scanned", "recognized", "planned"):
+            config["_resume_files"] = payload.get("files") or []
+        if checkpoint.get("phase") in ("recognized", "planned"):
+            config["_resume_preview"] = payload.get("preview") or None
+    DIR_CACHE_LOCAL.items = {}
+    DIR_CACHE_LOCAL.verified = {}
+    # 等待正在进行的手动整理结束后再开始，避免并发移动。
+    ORGANIZE_EXEC_LOCK.acquire()
+    with AUTO_LOCK:
+        # 每次真正开始执行前重置取消标记，避免上一次任务被取消后，
+        # 这个标记还留着，导致新任务一开始就被误判为"已取消"。
+        AUTO_JOB["cancel_requested"] = False
+    try:
+        if not config.get("_resume_files"):
+            _prefetch_source_dirs(config.get("cookie"), config.get("source_cids") or [], 3)
+        result = _run_auto_job_core(config, task_title)
+        _checkpoint_clear(task_key)
+        return result
+    finally:
+        ORGANIZE_EXEC_LOCK.release()
+        _pause_dir_watcher_after_task()
+        DIR_CACHE_LOCAL.items = {}
+        DIR_CACHE_LOCAL.verified = {}
+
+
+def _run_auto_job_with_network_recovery(config, task_title="智能托管任务"):
+    """整个扫描阶段因瞬时网络故障中断时，冷却后从检查点补跑一次。"""
+    try:
+        result = _run_auto_job(config, task_title)
+        result.setdefault("job_retry_attempted", 0)
+        return result
+    except Exception as exc:
+        if not _is_transient_network_error(exc):
+            raise
+        _record_diagnostic("warning", "auto-retry",
+                           "任务因临时网络故障中断，10秒后自动补跑一次",
+                           {"reason": _scrub_diagnostic_text(exc)[:180]})
+        if SERVER_STOPPING.wait(10):
+            raise
+        result = _run_auto_job(config, task_title)
+        result["job_retry_attempted"] = 1
+        result["job_retry_success"] = 1
+        return result
+
+
+def _validate_auto_config(params):
+    """校验并规范化定时/单次自动整理的共享配置。"""
+    params = dict(params or {})
+    params["tmdb_token"] = str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip()
+    rename_enabled = params.get("rename_enabled") is not False
+    move_enabled = params.get("move_enabled") is not False
+    source_cids = params.get("source_cids")
+    if isinstance(source_cids, list) and source_cids:
+        source_cids = [str(cid).strip() for cid in source_cids]
+    elif str(params.get("source_cid") or "").strip():
+        source_cids = [str(params["source_cid"]).strip()]
+    else:
+        source_cids = []
+    required = ("cookie", "tmdb_token") + (("movie_cid", "tv_cid") if move_enabled else ())
+    if not source_cids or any(not str(params.get(key) or "").strip() for key in required):
+        raise ValueError("自动整理配置不完整")
+    for cid in source_cids:
+        if not re.fullmatch(r"\d{1,20}", cid):
+            raise ValueError("待整理目录 cid 无效")
+    if move_enabled:
+        for key in ("movie_cid", "tv_cid"):
+            if not re.fullmatch(r"\d{1,20}", str(params[key])):
+                raise ValueError("媒体库目录 cid 无效")
+    anime_cid = str(params.get("anime_cid") or "").strip()
+    if anime_cid and not re.fullmatch(r"\d{1,20}", anime_cid):
+        raise ValueError("动漫媒体库目录 cid 无效")
+    raw_interval = params.get("interval_minutes", 360)
+    interval = int(360 if raw_interval in (None, "") else raw_interval)
+    if interval < 1 or interval > 10080:
+        raise ValueError("扫描间隔必须在 1 分钟到 7 天之间")
+    config = dict(params)
+    config["rename_enabled"] = rename_enabled
+    config["move_enabled"] = move_enabled
+    if not config["rename_enabled"] and not config["move_enabled"]:
+        raise ValueError("重命名和分类移动至少开启一项")
+    config["source_cids"] = source_cids
+    config["interval_minutes"] = interval
+    config["watch_enabled"] = bool(params.get("watch_enabled"))
+    raw_watch_interval = params.get("watch_interval_seconds", 90)
+    try:
+        watch_interval = int(90 if raw_watch_interval in (None, "") else raw_watch_interval)
+    except (TypeError, ValueError):
+        watch_interval = 90
+    config["watch_interval_seconds"] = max(30, min(watch_interval, 1800))
+    raw_active_interval = params.get("watch_active_interval_seconds", 15)
+    try:
+        active_interval = int(15 if raw_active_interval in (None, "") else raw_active_interval)
+    except (TypeError, ValueError):
+        active_interval = 15
+    config["watch_active_interval_seconds"] = max(5, min(active_interval, config["watch_interval_seconds"]))
+    raw_stable_rounds = params.get("watch_stable_rounds", 2)
+    try:
+        stable_rounds = int(2 if raw_stable_rounds in (None, "") else raw_stable_rounds)
+    except (TypeError, ValueError):
+        stable_rounds = 2
+    config["watch_stable_rounds"] = max(1, min(stable_rounds, 5))
+    # 提前渲染样例以拒绝非法或空模板，避免扫描结束后才报错。
+    sample = {"title": "示例", "original_title": "示例", "year": "2026",
+              "tmdb_id": "1", "season": 1, "episode": 1,
+              "episode_title": "示例", "original": "示例"}
+    for key, default in (("movie_folder_template", DEFAULT_MEDIA_FOLDER_TEMPLATE),
+                         ("tv_folder_template", DEFAULT_MEDIA_FOLDER_TEMPLATE),
+                         ("season_folder_template", DEFAULT_SEASON_FOLDER_TEMPLATE)):
+        config[key] = str(config.get(key) or default)
+        _render_name_template(config[key], sample)
+    return config
+
+
+def _persist_auto_job(enabled, config=None, next_run=None):
+    data = {"enabled": bool(enabled), "config": config if enabled else None,
+            "next_run": float(next_run or 0) if enabled else None, "saved_at": time.time()}
+    tmp = AUTO_CONFIG_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, AUTO_CONFIG_FILE)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _restore_auto_job():
+    try:
+        with open(AUTO_CONFIG_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if not saved.get("enabled") or not isinstance(saved.get("config"), dict):
+            return False
+        config = _validate_auto_config(saved["config"])
+        stop_event = threading.Event()
+        next_run = max(time.time() + 3, float(saved.get("next_run") or 0))
+        with AUTO_LOCK:
+            AUTO_JOB.update({"enabled": True, "running": False, "config": config,
+                             "next_run": next_run, "last_run": None, "last_result": None,
+                             "started_at": None, "stop": stop_event, "watch_pending_trigger": False})
+        threading.Thread(target=_auto_worker, args=(stop_event,), daemon=True).start()
+        return True
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+
+
+def _persist_watch_job(enabled, config=None):
+    """目录体积监听自己的持久化，跟定时任务（_persist_auto_job）各存各的文件，
+    互不覆盖，这样关掉定时任务不会连带把监听配置也清空。"""
+    data = {"enabled": bool(enabled), "config": config if enabled else None, "saved_at": time.time()}
+    tmp = WATCH_CONFIG_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, WATCH_CONFIG_FILE)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _restore_watch_job():
+    try:
+        with open(WATCH_CONFIG_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if not saved.get("enabled") or not isinstance(saved.get("config"), dict):
+            return False
+        config = _validate_auto_config(saved["config"])
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+    with AUTO_LOCK:
+        WATCH_JOB.update({"enabled": True, "config": config})
+    return True
+
+
+def _run_once_worker(config, task_title="智能托管任务"):
+    started = time.time()
+    run_kind = "scheduled" if task_title == "定时整理任务" else "immediate"
+    with AUTO_LOCK:
+        AUTO_JOB["started_at"] = time.time()
+    try:
+        result = _run_auto_job_with_network_recovery(config, task_title)
+    except Exception as exc:
+        result = {"state": 0, "message": ((task_title + "失败：") + str(exc))[:180]}
+    result["duration_seconds"] = round(time.time() - started, 1)
+    if not result.get("no_task"):
+        record_task_run(result, run_kind, result["duration_seconds"])
+        if result.get("cancelled"):
+            _notify_quietly(config, task_title + "已取消",
+                            _task_notification_content(result), "warning")
+        else:
+            _notify_quietly(config, task_title + "完成" if result.get("state") else task_title + "失败",
+                            _task_notification_content(result),
+                            "success" if result.get("state") and not result.get("failed") else "error")
+    if not result.get("no_task") and result.get("attention_count"):
+        names = ["- %s：%s" % (x.get("name"), x.get("reason"))
+                 for x in result.get("attention_items") or []]
+        _notify_quietly(config, "有%d个项目需要人工确认" % result["attention_count"],
+                        "\n".join(names) + "\n\n请打开智能托管预览进行选择。", "attention")
+    now = time.time()
+    with AUTO_LOCK:
+        AUTO_JOB["running"] = False
+        AUTO_JOB["started_at"] = None
+        AUTO_JOB["last_run"] = now
+        AUTO_JOB["last_result"] = result
+
+
+def _auto_worker(stop_event):
+    while not SERVER_STOPPING.is_set() and not stop_event.is_set():
+        with AUTO_LOCK:
+            config = dict(AUTO_JOB.get("config") or {})
+            next_run = AUTO_JOB.get("next_run") or time.time()
+            # 目录体积监听在上一轮任务运行期间发出的触发不会被丢弃：任务一结束、
+            # 本循环下一次醒来（至多 30 秒）就会在这里消费掉，立即补跑一次。
+            if AUTO_JOB.get("watch_pending_trigger") and not AUTO_JOB.get("running"):
+                AUTO_JOB["watch_pending_trigger"] = False
+                AUTO_JOB["next_run"] = time.time()
+                next_run = AUTO_JOB["next_run"]
+        wait = max(0, next_run - time.time())
+        if stop_event.wait(min(wait, 30)):
+            break
+        if wait > 0:
+            continue
+        with AUTO_LOCK:
+            AUTO_JOB["running"] = True
+            AUTO_JOB["started_at"] = time.time()
+        started = time.time()
+        try:
+            result = _run_auto_job_with_network_recovery(config, "定时整理任务")
+        except Exception as exc:
+            result = {"state": 0, "message": ("自动整理失败：" + str(exc))[:180]}
+        result["duration_seconds"] = round(time.time() - started, 1)
+        if not result.get("no_task"):
+            record_task_run(result, "scheduled", result["duration_seconds"])
+            if result.get("cancelled"):
+                _notify_quietly(config, "定时整理任务已取消",
+                                _task_notification_content(result), "warning")
+            else:
+                _notify_quietly(config, "定时整理任务完成" if result.get("state") else "定时整理任务失败",
+                                _task_notification_content(result) + ("\n\n进度：100%" if result.get("state") else ""),
+                                "success" if result.get("state") and not result.get("failed") else "error")
+        if not result.get("no_task") and result.get("attention_count"):
+            names = ["- %s：%s" % (x.get("name"), x.get("reason"))
+                     for x in result.get("attention_items") or []]
+            _notify_quietly(config, "有%d个项目需要人工确认" % result["attention_count"],
+                            "\n".join(names) + "\n\n请打开智能托管预览进行选择。", "attention")
+        now = time.time()
+        with AUTO_LOCK:
+            AUTO_JOB["running"] = False
+            AUTO_JOB["started_at"] = None
+            AUTO_JOB["last_run"] = now
+            AUTO_JOB["last_result"] = result
+            # 任务运行期间用户可能修改了间隔；完成后必须读取最新配置，不能
+            # 用本轮开始时复制的旧 config 把新设置覆盖回去。
+            latest_config = dict(AUTO_JOB.get("config") or config)
+            AUTO_JOB["next_run"] = now + int(latest_config.get("interval_minutes") or 360) * 60
+            persisted_next_run = AUTO_JOB["next_run"]
+        _pause_dir_watcher_after_task()
+        _persist_auto_job(True, latest_config, persisted_next_run)
+
+
+# ==================== 115 离线（lixian）SSP 加密 ====================
+# 纯标准库移植自 p115cipher（ChenyangGao，GPLv3）的 RSA-1024 + XOR 算法，
+# 仅依赖 os.urandom 与内置 pow()，iOS a-Shell / Pyto 无需 pip 即可运行。
+# 结构：rand_key(16B) 嵌入密文头部 → 明文 XOR 混淆 → 字节反转 → XOR G_key_l
+#       → 分块 117 字节 → PKCS#1 v1.5 type2 填充 → RSA 公钥加密为 128 字节块
+#       → 整体 base64。
+_LX_G_KTS = bytes((
+    0xf0, 0xe5, 0x69, 0xae, 0xbf, 0xdc, 0xbf, 0x8a, 0x1a, 0x45, 0xe8, 0xbe, 0x7d, 0xa6, 0x73, 0xb8,
+    0xde, 0x8f, 0xe7, 0xc4, 0x45, 0xda, 0x86, 0xc4, 0x9b, 0x64, 0x8b, 0x14, 0x6a, 0xb4, 0xf1, 0xaa,
+    0x38, 0x01, 0x35, 0x9e, 0x26, 0x69, 0x2c, 0x86, 0x00, 0x6b, 0x4f, 0xa5, 0x36, 0x34, 0x62, 0xa6,
+    0x2a, 0x96, 0x68, 0x18, 0xf2, 0x4a, 0xfd, 0xbd, 0x6b, 0x97, 0x8f, 0x4d, 0x8f, 0x89, 0x13, 0xb7,
+    0x6c, 0x8e, 0x93, 0xed, 0x0e, 0x0d, 0x48, 0x3e, 0xd7, 0x2f, 0x88, 0xd8, 0xfe, 0xfe, 0x7e, 0x86,
+    0x50, 0x95, 0x4f, 0xd1, 0xeb, 0x83, 0x26, 0x34, 0xdb, 0x66, 0x7b, 0x9c, 0x7e, 0x9d, 0x7a, 0x81,
+    0x32, 0xea, 0xb6, 0x33, 0xde, 0x3a, 0xa9, 0x59, 0x34, 0x66, 0x3b, 0xaa, 0xba, 0x81, 0x60, 0x48,
+    0xb9, 0xd5, 0x81, 0x9c, 0xf8, 0x6c, 0x84, 0x77, 0xff, 0x54, 0x78, 0x26, 0x5f, 0xbe, 0xe8, 0x1e,
+    0x36, 0x9f, 0x34, 0x80, 0x5c, 0x45, 0x2c, 0x9b, 0x76, 0xd5, 0x1b, 0x8f, 0xcc, 0xc3, 0xb8, 0xf5,
+))
+_LX_G_KEY_L = b"x\x06\xadL3\x86]\x18L\x01?F"
+_LX_RSA_KEY = b"\x8d\xa5\xa5\x8d"  # 默认 rand_key（16 零字节）对应的固定 XOR 密钥
+_LX_RSA_N = 0x8686980c0f5a24c4b9d43020cd2c22703ff3f450756529058b1cf88f09b8602136477198a6e2683149659bd122c33592fdb5ad47944ad1ea4d36c6b172aad6338c3bb6ac6227502d010993ac967d1aef00f0c8e038de2e4d3bc2ec368af2e9f10a6f1eda4f7262f136420c07c331b871bf139f74f3010e3c4fe57df3afb71683
+_LX_RSA_E = 0x10001
+# 离线 SSP 接口使用安卓客户端 UA；查询/删除接口沿用桌面浏览器 WEB_UA
+LIXIAN_UA = {"User-Agent": "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_android/36.2.28"}
+LIXIAN_APP_VER = "36.2.28"
+
+
+def _lx_xor(src, key):
+    """p115cipher 的 xor()：首段 len(src)&3 字节对齐后，key 按整块循环逐字节异或"""
+    out = bytearray()
+    i = len(src) & 3
+    for a in range(i):
+        out.append(src[a] ^ key[a])
+    klen = len(key)
+    for j in range(i, len(src)):
+        out.append(src[j] ^ key[(j - i) % klen])
+    return bytes(out)
+
+
+def _lx_gen_key(rand_key, sk_len=4):
+    """由 16 字节 rand_key 派生 XOR 混淆密钥（rsa_gen_key）"""
+    xor_key = bytearray(sk_len)
+    length = sk_len * (sk_len - 1)
+    index = 0
+    for i in range(sk_len):
+        x = (rand_key[i] + _LX_G_KTS[index]) & 0xFF
+        xor_key[i] = _LX_G_KTS[length] ^ x
+        length -= sk_len
+        index += sk_len
+    return bytes(xor_key)
+
+
+def _lx_rsa_encrypt_blocks(data):
+    """明文分块 117 字节，PKCS#1 v1.5 type2 填充后公钥加密为 128 字节块"""
+    out = bytearray()
+    for off in range(0, len(data), 117):
+        chunk = data[off:off + 117]
+        m = int.from_bytes(b"\x00" + b"\x02" * (126 - len(chunk)) + b"\x00" + chunk, "big")
+        out += pow(m, _LX_RSA_E, _LX_RSA_N).to_bytes(128, "big")
+    return bytes(out)
+
+
+def _lx_rsa_decrypt_blocks(cipher):
+    """128 字节密文块用同一公钥做模幂还原（115 用私钥加密响应，公钥即可解）"""
+    out = bytearray()
+    for off in range(0, len(cipher), 128):
+        p = pow(int.from_bytes(cipher[off:off + 128], "big"), _LX_RSA_E, _LX_RSA_N)
+        b = p.to_bytes((p.bit_length() + 7) >> 3, "big")
+        out += b[b.index(0) + 1:]
+    return bytes(out)
+
+
+def lixian_encrypt(plain):
+    """明文 bytes → base64 密文 bytes（每次随机 rand_key）"""
+    rand_key = os.urandom(16)
+    key = _lx_gen_key(rand_key)
+    tmp = _lx_xor(plain, key)[::-1]
+    xor_data = rand_key + _lx_xor(tmp, _LX_G_KEY_L)
+    return base64.b64encode(_lx_rsa_encrypt_blocks(xor_data))
+
+
+def lixian_decrypt(cipher_b64):
+    """base64 密文 bytes/str → 明文 bytes"""
+    # 与 p115cipher.rsa_decrypt 默认路径一致：key_l 由报文内嵌 randkey 派生（12 字节），
+    # 最终 XOR 用固定 RSA_KEY（对应默认 16 零字节 rand_key 的特例）
+    data = _lx_rsa_decrypt_blocks(base64.b64decode(cipher_b64))
+    key_l = _lx_gen_key(data[:16], 12)
+    tmp = _lx_xor(data[16:], key_l)[::-1]
+    return _lx_xor(tmp, _LX_RSA_KEY)
+
+
+def lixian_uid_from_cookie(cookie):
+    """从 cookie 中解析 UID 数字（格式 UID=12345_xxx → 12345）"""
+    m = re.search(r"(?:^|;\s*)UID=(\d+)", cookie or "")
+    return m.group(1) if m else ""
+
+
+def check_cookie(cookie):
+    """检测 115 cookie 是否有效，返回 {"state":1,"valid":bool,"name":str}"""
+    if not cookie:
+        return {"state": 1, "valid": False, "name": ""}
+    name = ""
+    try:
+        body, _ = fetch("https://webapi.115.com/user/info", cookie=cookie,
+                        extra_headers=WEB_UA)
+        data = json.loads(body.decode("utf-8", "replace"))
+        if data.get("state") and data.get("data"):
+            info = data["data"]
+            name = info.get("user_name") or info.get("user_pun") or ""
+            return {"state": 1, "valid": True, "name": name}
+    except Exception:
+        pass
+    # 兜底：再试 my.115.com nav 接口（取不到用户名，只判断有效性）
+    try:
+        body, _ = fetch("https://my.115.com/?ct=ajax&ac=nav", cookie=cookie,
+                        extra_headers=WEB_UA)
+        data = json.loads(body.decode("utf-8", "replace"))
+        if data.get("state"):
+            return {"state": 1, "valid": True, "name": name}
+    except Exception:
+        pass
+    return {"state": 1, "valid": False, "name": ""}
+
+
+class LocalHTTPServer(ThreadingHTTPServer):
+    """关闭监听和现有浏览器连接，不等待长轮询或嵌入式解释器退出。"""
+
+    daemon_threads = True
+    block_on_close = False
+    allow_reuse_address = True
+
+    def __init__(self, *args, **kwargs):
+        self._connections_lock = threading.Lock()
+        self._connections = set()
+        self._stopping = False
+        self._shutdown_started = False
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        with self._connections_lock:
+            stopping = self._stopping
+            if not stopping:
+                self._connections.add(request)
+        if stopping:
+            self.shutdown_request(request)
+        elif IS_PYTO_RUNTIME:
+            try:
+                self.finish_request(request, client_address)
+            except Exception:
+                self.handle_error(request, client_address)
+            finally:
+                self.shutdown_request(request)
+        else:
+            super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        with self._connections_lock:
+            self._connections.discard(request)
+        super().shutdown_request(request)
+
+    def stop_accepting(self, response_socket=None):
+        with self._connections_lock:
+            self._stopping = True
+            SERVER_STOPPING.set()
+            # select() 可能仍持有监听 socket 的内核引用；只 close() 会短暂允许连接。
+            # 先 shutdown() 唤醒等待并停止接受连接，再关闭文件描述符。
+            try:
+                self.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            # 只关闭监听端口；daemon_threads + block_on_close=False 不等待业务线程。
+            super().server_close()
+            connections = [s for s in self._connections if s is not response_socket]
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            connection.close()
+
+    def finish_shutdown(self):
+        with self._connections_lock:
+            if self._shutdown_started:
+                return
+            self._shutdown_started = True
+        # 响应发送完成后才退出服务循环，避免独立运行时进程提前退出、丢失响应。
+        threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def server_close(self):
+        self.stop_accepting()
+
+    def handle_error(self, request, client_address):
+        if not self._stopping:
+            super().handle_error(request, client_address)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # 安静模式
+        pass
+
+    def _send(self, body, ctype="application/json; charset=utf-8", code=200):
+        self.close_connection = True
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            # CORS 严格白名单：仅当请求 Origin 属于本服务时回显该 Origin，
+            # 否则不发送 Access-Control-Allow-Origin 头（绝不用 *）。
+            origin = self.headers.get("Origin")
+            if origin in ALLOWED_ORIGINS:
+                self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # iOS Safari/Chrome 刷新、切到后台或取消 fetch 时会主动关闭 socket。
+            # 响应已经无人接收，安静结束即可，不能在错误处理里再次写回连接。
+            self.close_connection = True
+            return
+
+    def _send_error(self, msg, code=200):
+        # 注意：错误信息只写固定文案 / 异常类型，绝不回显 cookie（CK）
+        self._send(json.dumps({"state": 0, "message": msg}).encode("utf-8"), code=code)
+
+    def _lan_authed(self):
+        raw = self.headers.get("Cookie", "")
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == LAN_COOKIE_NAME and v in LAN_SESSIONS:
+                return True
+        return False
+
+    def _lan_gate(self, path):
+        """LAN 模式门禁：非本机访问者必须先输入访问密码（Cookie 会话）。"""
+        if not LAN_MODE or _is_loopback_addr(self.client_address[0]):
+            return True
+        if not _host_is_trusted(self.headers.get("Host")):
+            self._send(b"forbidden host", "text/plain; charset=utf-8", 403)
+            return False
+        if self._lan_authed():
+            return True
+        if path.startswith("/api115/"):
+            self._send_error("unauthorized", code=401)
+        else:
+            self._send(LAN_LOGIN_PAGE.replace("%MSG%", "").encode("utf-8"),
+                       "text/html; charset=utf-8", 401)
+        return False
+
+    def _lan_login(self):
+        ip = self.client_address[0]
+        now = time.time()
+        with LAN_LOCK:
+            count, until = LAN_FAILS.get(ip, (0, 0))
+            locked = until > now
+        msg = ""
+        if locked:
+            msg = "<p>尝试次数过多，请 1 分钟后再试</p>"
+        else:
+            try:
+                length = min(int(self.headers.get("Content-Length") or 0), 1024)
+            except ValueError:
+                length = 0
+            form = parse_qs(self.rfile.read(length).decode("utf-8", "replace")) if length else {}
+            given = (form.get("password") or [""])[0]
+            if secrets.compare_digest(given.encode("utf-8"), LAN_PASSWORD.encode("utf-8")):
+                sid = secrets.token_hex(32)
+                with LAN_LOCK:
+                    LAN_SESSIONS.add(sid)
+                    LAN_FAILS.pop(ip, None)
+                self.close_connection = True
+                self.send_response(303)
+                self.send_header("Location", "/")
+                self.send_header("Set-Cookie", "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"
+                                 % (LAN_COOKIE_NAME, sid))
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            with LAN_LOCK:
+                count += 1
+                LAN_FAILS[ip] = (count, now + 60 if count >= 5 else 0)
+                if count >= 5:
+                    LAN_FAILS[ip] = (0, now + 60)
+            msg = "<p>密码错误</p>"
+        self._send(LAN_LOGIN_PAGE.replace("%MSG%", msg).encode("utf-8"),
+                   "text/html; charset=utf-8", 401)
+
+    def _check_api(self, path):
+        """/api115/* 统一门禁：来源白名单 + 会话令牌。通过返回 True。"""
+        if not _has_allowed_source(self.headers):
+            self._send_error("forbidden origin", code=403)
+            return False
+        if path == "/api115/session":
+            return True  # 颁发令牌本身只要求来源合法
+        auth = self.headers.get("Authorization", "")
+        if auth != "Bearer " + SESSION_TOKEN:
+            self._send_error("unauthorized", code=401)
+            return False
+        return True
+
+    def do_HEAD(self):
+        if not self._lan_gate(urlparse(self.path).path):
+            return
+        # 通道探测：本地直接应答，不转发 115。
+        # 否则前端每次打开页面都会白拿一次 token，徒增请求特征。
+        if urlparse(self.path).path == "/api115/token":
+            if not self._check_api("/api115/token"):
+                return
+            return self._send(b"")
+        self.do_GET()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if not self._lan_gate(path):
+            return
+        qs = parse_qs(urlparse(self.path).query)
+        if path.startswith("/api115/") and not self._check_api(path):
+            return
+        try:
+            if path == "/api115/session":
+                # 颁发本地会话令牌（已通过 _check_api 的 Origin/Referer 白名单校验）
+                self._send(json.dumps({"state": 1, "token": SESSION_TOKEN,
+                                       "version": PROXY_VERSION,
+                                       "capabilities": {"immediate_shutdown": True,
+                                                        "tmdb_rename": True,
+                                                        "tmdb_auto_organize": True}}).encode("utf-8"))
+            elif path == "/api115/probe":
+                with AUTO_LOCK:
+                    auto_running = bool(AUTO_JOB.get("running"))
+                    auto_enabled = bool(AUTO_JOB.get("enabled"))
+                with DIAGNOSTIC_LOCK:
+                    last_error = next((dict(x) for x in reversed(DIAGNOSTIC_EVENTS)
+                                       if x.get("level") == "error"), None)
+                self._send(json.dumps({
+                    "state": 1, "version": PROXY_VERSION,
+                    "uptime_seconds": round(time.time() - SERVER_STARTED_AT, 1),
+                    "runtime": "Pyto" if IS_PYTO_RUNTIME else platform.python_implementation(),
+                    "threads": threading.active_count(),
+                    "auto_running": auto_running, "auto_enabled": auto_enabled,
+                    "last_error": last_error, "server_time": time.time(),
+                }, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/token":
+                body, _ = fetch("https://qrcodeapi.115.com/api/1.0/web/1.0/token/")
+                self._send(body)
+            elif path == "/api115/status":
+                # 注意：115 的 status 接口是长轮询，无变化时挂起约 30 秒才返回空 data
+                try:
+                    body, _ = fetch("https://qrcodeapi.115.com/get/status/?" + urlparse(self.path).query,
+                                    timeout=45)
+                except Exception:
+                    # 上游超时或断线时回一个"继续等待"，让前端接着轮询
+                    body = b'{"state":1,"code":0,"message":"","data":{"status":null}}'
+                self._send(body)
+            elif path == "/api115/qr":
+                uid = qs.get("uid", [""])[0]
+                body, ctype = fetch(f"https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid={uid}")
+                self._send(body, ctype)
+            else:
+                self._serve_static(path)
+        except Exception as e:
+            _record_diagnostic("error", "http_get", type(e).__name__, {"path": path})
+            self._send_error(f"转发 115 失败: {type(e).__name__}")
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if LAN_MODE and path == "/__lan_login" and not _is_loopback_addr(self.client_address[0]):
+            if not _host_is_trusted(self.headers.get("Host")):
+                return self._send(b"forbidden host", "text/plain; charset=utf-8", 403)
+            return self._lan_login()
+        if not self._lan_gate(path):
+            return
+        if path not in ORGANIZE_EXEC_PATHS:
+            return self._do_post_inner()
+        if not self._check_api(path):
+            return
+        if not ORGANIZE_EXEC_LOCK.acquire(blocking=False):
+            # 这把锁是通用的整理互斥锁：定时任务、手动立即扫描、目录体积监听
+            # 触发的一次性任务都会占用它，提示文案不能只写死成"定时整理任务"，
+            # 否则用户明明关了定时自动整理、看到这句话会觉得是误报。
+            with AUTO_LOCK:
+                scheduled_running = bool(AUTO_JOB.get("enabled")) and bool(AUTO_JOB.get("running"))
+            reason = "定时整理任务" if scheduled_running else "整理任务（手动立即扫描或目录体积监听触发）"
+            return self._send_error(reason + "正在运行，请等它结束后再执行")
+        try:
+            return self._do_post_inner()
+        finally:
+            ORGANIZE_EXEC_LOCK.release()
+            _pause_dir_watcher_after_task()
+
+    def _do_post_inner(self):
+        path = urlparse(self.path).path
+        if path not in ("/api115/result", "/api115/devices", "/api115/logout", "/api115/check",
+                        "/api115/shutdown",
+                        "/api115/lixian/add", "/api115/lixian/list", "/api115/lixian/del",
+                        "/api115/lixian/clear", "/api115/share/list", "/api115/share/save",
+                        "/api115/dup/list", "/api115/dup/delete",
+                        "/api115/notify/send", "/api115/notify/config", "/api115/notify/records",
+                        "/api115/notify/retry", "/api115/notify/report", "/api115/notify/task-run",
+                        "/api115/diagnostic/export", "/api115/failures/list",
+                        "/api115/failures/retry", "/api115/failures/clear",
+                        "/api115/failures/retry-group", "/api115/failures/reconcile",
+                        "/api115/media_hook/config", "/api115/media_hook/refresh",
+                        "/api115/tmdb/scan/start", "/api115/tmdb/scan/status",
+                        "/api115/tmdb/scan/cancel",
+                        "/api115/tmdb/preview", "/api115/tmdb/preview/start",
+                        "/api115/tmdb/preview/status", "/api115/tmdb/preview/cancel",
+                        "/api115/tmdb/rename", "/api115/tmdb/organize",
+                        "/api115/tmdb/search",
+                        "/api115/tmdb/auto/start", "/api115/tmdb/auto/stop",
+                        "/api115/tmdb/auto/interval",
+                        "/api115/tmdb/auto/status", "/api115/tmdb/auto/run",
+                        "/api115/tmdb/auto/cancel",
+                        "/api115/tmdb/watch/start", "/api115/tmdb/watch/stop",
+                        "/api115/tmdb/undo"):
+            return self._send_error("unknown path")
+        if not self._check_api(path):
+            return
+        # 只接受 JSON 请求体
+        ctype = self.headers.get("Content-Type", "")
+        if "application/json" not in ctype.lower():
+            return self._send_error("只接受 application/json 请求体")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send_error("无效的 Content-Length")
+        # 请求体大小上限，防止异常大请求耗资源
+        if length <= 0 or length > MAX_POST_BODY:
+            return self._send_error("请求体为空或超过 2MB 上限")
+        try:
+            params = json.loads(self.rfile.read(length) or b"{}")
+            if path == "/api115/shutdown" and LAN_MODE and not _is_loopback_addr(self.client_address[0]):
+                self._send_error("局域网访问不能关闭后端，请在运行后端的电脑上操作")
+            elif path == "/api115/shutdown":
+                # 只允许已通过“本机来源 + 临时会话令牌”双重校验的页面关闭后端。
+                # 先关闭监听和其它浏览器连接，再返回确认；无需前端等待断线探测。
+                self.server.stop_accepting(response_socket=self.connection)
+                try:
+                    self._send(json.dumps({"state": 1, "stopped": True,
+                                           "version": PROXY_VERSION,
+                                           "message": "后端监听已关闭"},
+                                          ensure_ascii=False).encode("utf-8"))
+                    self.wfile.flush()
+                finally:
+                    # 即使浏览器提前取消响应，也必须完成关闭。
+                    self.server.finish_shutdown()
+            elif path == "/api115/check":
+                # 检测 cookie 有效性（webapi.115.com 取用户名，my.115.com 兜底）
+                # cookie 走 POST JSON 正文，不再出现在 URL 中
+                cookie = params.get("cookie", "")
+                self._send(json.dumps(check_cookie(cookie),
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/result":
+                app = params.get("app", "web")
+                uid = params.get("account", "")
+                url = f"https://passportapi.115.com/app/1.0/{app}/1.0/login/qrcode/"
+                body, _ = fetch(url, urlencode({"app": app, "account": uid}).encode("utf-8"))
+                self._send(body)
+            elif path == "/api115/devices":
+                # 查询已登录设备，cookie 由前端传入（passportapi 域名，GET 带 Cookie 头）
+                cookie = params.get("cookie", "")
+                url = "https://passportapi.115.com/app/1.0/web/1.0/login_log/login_devices"
+                body, _ = fetch(url, cookie=cookie)
+                self._send(body)
+            elif path == "/api115/lixian/add":
+                # 添加磁力离线任务：明文 JSON 内联 SSP 加密后转发 lixianssp 接口
+                cookie = params.get("cookie", "")
+                urls = params.get("urls") or []
+                if not isinstance(urls, list):
+                    urls = [urls]
+                urls = [str(u).strip() for u in urls if str(u).strip()][:20]
+                if not urls:
+                    return self._send_error("urls 为空")
+                # 离线任务保存目录：前端目录选择器透传（cid 字符串），缺省 "0" = 根目录
+                wp_path_id = str(params.get("wp_path_id") or "0").strip()
+                if not re.fullmatch(r"\d{1,20}", wp_path_id):
+                    return self._send_error("无效的 wp_path_id")
+                uid = lixian_uid_from_cookie(cookie)
+                if not uid:
+                    return self._send_error("无法从 cookie 解析 UID，请确认 CK 包含 UID 字段")
+                payload = {
+                    "ac": "add_task_urls",
+                    "wp_path_id": wp_path_id,
+                    "app_ver": LIXIAN_APP_VER,
+                    "uid": uid,
+                }
+                for i, u in enumerate(urls):
+                    payload["url[%d]" % i] = u
+                enc = lixian_encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                body, _ = fetch("https://lixian.115.com/lixianssp/?ac=add_task_urls",
+                                urlencode({"data": enc.decode("ascii")}).encode("utf-8"),
+                                cookie=cookie, extra_headers=LIXIAN_UA)
+                resp = json.loads(body.decode("utf-8", "replace"))
+                # 响应的 data 字段用同一算法逆向还原后再返回给前端
+                if isinstance(resp, dict) and resp.get("data"):
+                    try:
+                        resp["data"] = json.loads(
+                            lixian_decrypt(resp["data"]).decode("utf-8", "replace"))
+                    except Exception:
+                        pass  # 还原失败则原样返回，由前端容错展示
+                self._send(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/lixian/list":
+                # 离线任务列表（固定 ct/ac 白名单转发，仅 page 可控）
+                cookie = params.get("cookie", "")
+                try:
+                    page = int(params.get("page") or 1)
+                except (TypeError, ValueError):
+                    page = 1
+                page = min(max(page, 1), 999)
+                url = ("https://lixian.115.com/lixian/?ct=lixian&ac=task_lists&page=%d" % page)
+                body, _ = fetch(url, b"", cookie=cookie, extra_headers=WEB_UA)
+                self._send(body)
+            elif path == "/api115/lixian/del":
+                # 删除离线任务：hash[0]=<info_hash>&flag=0（flag=1 同时删除源文件）
+                cookie = params.get("cookie", "")
+                info_hash = str(params.get("hash", "")).strip().lower()
+                if not re.fullmatch(r"[0-9a-f]{40}", info_hash):
+                    return self._send_error("无效的 info_hash")
+                flag = "1" if str(params.get("flag", "0")) == "1" else "0"
+                url = "https://lixian.115.com/lixian/?ct=lixian&ac=task_del"
+                body, _ = fetch(url, urlencode({"hash[0]": info_hash, "flag": flag}).encode("utf-8"),
+                                cookie=cookie, extra_headers=WEB_UA)
+                self._send(body)
+            elif path == "/api115/lixian/clear":
+                # 批量清除离线记录：task_clear 接口（p115client 确认）
+                # flag: 0=已完成 1=全部 2=已失败 4=已完成+删源文件 5=全部+删源文件
+                # 白名单校验，拒绝其它值（如 3=进行中，误伤风险高，不开放）
+                cookie = params.get("cookie", "")
+                flag = params.get("flag")
+                try:
+                    flag = int(flag)
+                except (TypeError, ValueError):
+                    return self._send_error("无效的 flag")
+                if flag not in (0, 1, 2, 4, 5):
+                    return self._send_error("flag 仅允许 0/1/2/4/5")
+                url = "https://clouddownload.115.com/web/?ac=task_clear"
+                body, _ = fetch(url, urlencode({"flag": flag}).encode("utf-8"),
+                                cookie=cookie, extra_headers=WEB_UA)
+                self._send(body)
+            elif path == "/api115/share/list":
+                # 分享链接文件列表：snap 接口纯转发
+                # （接口方案参考开源实现 115sharebatchsave / alist 的 snap+receive 流程）
+                cookie = params.get("cookie", "")
+                share_code = str(params.get("share_code", "")).strip()
+                receive_code = str(params.get("receive_code", "")).strip()
+                if not re.fullmatch(r"[0-9a-zA-Z]{5,20}", share_code):
+                    return self._send_error("无效的 share_code")
+                if receive_code and not re.fullmatch(r"[0-9a-zA-Z]{1,10}", receive_code):
+                    return self._send_error("无效的 receive_code（提取码）")
+                try:
+                    offset = int(params.get("offset") or 0)
+                    limit = int(params.get("limit") or 100)
+                except (TypeError, ValueError):
+                    return self._send_error("offset/limit 必须为整数")
+                if offset < 0:
+                    return self._send_error("offset 不能为负数")
+                limit = min(max(limit, 1), 1150)  # 与文件列表一致，单页上限 1150
+                url = "https://webapi.115.com/share/snap?" + urlencode({
+                    "share_code": share_code, "receive_code": receive_code,
+                    "offset": offset, "limit": limit, "cid": "",
+                })
+                body, _ = fetch(url, timeout=30, cookie=cookie, extra_headers=WEB_UA)
+                self._send(body)
+            elif path == "/api115/share/save":
+                # 分享转存：可选先建文件夹（files/add），再 share/receive 批量转存
+                # （接口方案参考开源实现 115sharebatchsave / alist 的 snap+receive 流程）
+                cookie = params.get("cookie", "")
+                share_code = str(params.get("share_code", "")).strip()
+                receive_code = str(params.get("receive_code", "")).strip()
+                if not re.fullmatch(r"[0-9a-zA-Z]{5,20}", share_code):
+                    return self._send_error("无效的 share_code")
+                if receive_code and not re.fullmatch(r"[0-9a-zA-Z]{1,10}", receive_code):
+                    return self._send_error("无效的 receive_code（提取码）")
+                file_ids = params.get("file_ids") or []
+                if not isinstance(file_ids, list):
+                    file_ids = [file_ids]
+                file_ids = [str(f).strip() for f in file_ids if str(f).strip()]
+                if not file_ids:
+                    return self._send_error("file_ids 为空")
+                if len(file_ids) > 1150:
+                    return self._send_error("单次最多转存 1150 项")
+                for f in file_ids:
+                    if not re.fullmatch(r"\d{1,20}", f):
+                        return self._send_error("非法的文件 id")
+                # 目标目录 cid：字符串处理（18~19 位 cid 超出 JS 安全整数，不做数值转换）
+                cid = str(params.get("cid") or "0").strip()
+                if not re.fullmatch(r"\d{1,20}", cid):
+                    return self._send_error("无效的目标目录 cid")
+                # 新文件夹名：剥掉路径分隔符与控制字符，防注入路径/怪异名称，截断 100 字
+                new_folder = re.sub(r"[/\\\x00-\x1f\x7f]", "",
+                                    str(params.get("new_folder") or "")).strip()[:100]
+                uid = lixian_uid_from_cookie(cookie)
+                if not uid:
+                    return self._send_error("无法从 cookie 解析 UID，请确认 CK 包含 UID 字段")
+                created_folder = ""
+                if new_folder:
+                    body, _ = fetch("https://webapi.115.com/files/add",
+                                    urlencode({"pid": cid, "cname": new_folder}).encode("utf-8"),
+                                    cookie=cookie, extra_headers=WEB_UA)
+                    resp = json.loads(body.decode("utf-8", "replace"))
+                    if not isinstance(resp, dict) or not resp.get("state"):
+                        msg = ""
+                        if isinstance(resp, dict):
+                            msg = resp.get("error") or resp.get("error_msg") or ""
+                        return self._send_error("新建文件夹失败：" + (msg or "115 返回失败"))
+                    # 新目录 cid 可能在顶层或 data.cid，取不到则中止（不能静默存错位置）
+                    new_cid = resp.get("cid")
+                    if new_cid is None and isinstance(resp.get("data"), dict):
+                        new_cid = resp["data"].get("cid")
+                    if new_cid is None or str(new_cid) == "":
+                        return self._send_error("新建文件夹成功但未返回 cid，请稍后在网盘中确认")
+                    cid = str(new_cid)
+                    created_folder = new_folder
+                form = {"user_id": uid, "share_code": share_code,
+                        "receive_code": receive_code, "file_id": ",".join(file_ids)}
+                if cid != "0":
+                    form["cid"] = cid
+                body, _ = fetch("https://webapi.115.com/share/receive",
+                                urlencode(form).encode("utf-8"),
+                                cookie=cookie, extra_headers=WEB_UA)
+                # 往透传的 JSON 里注入实际落点信息，供前端日志展示；
+                # 解析失败（非 JSON 响应）则原样透传，由前端容错展示
+                try:
+                    resp = json.loads(body.decode("utf-8", "replace"))
+                except Exception:
+                    self._send(body)
+                    return
+                if isinstance(resp, dict):
+                    resp["_proxy_saved_cid"] = cid
+                    if created_folder:
+                        resp["_proxy_created_folder"] = created_folder
+                self._send(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/dup/list":
+                # 文件去重：文件列表纯转发（参数白名单化，只允许 aid/cid/limit/offset/show_dir/count_folders/cur）
+                # body: {cookie, cid, offset, limit}
+                cookie = params.get("cookie", "")
+                # 前端以字符串形式传 cid：115 的 cid 可达 18~19 位，超出 JS Number
+                # 安全整数，若以 JSON 数字传输已在浏览器端静默丢精度（无法在此挽回）
+                try:
+                    cid = int(params.get("cid") or 0)
+                    offset = int(params.get("offset") or 0)
+                    limit = int(params.get("limit") or 1150)
+                except (TypeError, ValueError):
+                    return self._send_error("cid/offset/limit 必须为整数")
+                if cid < 0 or offset < 0:
+                    return self._send_error("cid/offset 不能为负数")
+                limit = min(max(limit, 1), 1150)  # 115 单页上限 1150
+                show_dir = 1 if str(params.get("show_dir", "1")) == "1" else 0
+                # cur=1 只罗列当前目录（cid 生效）；cur=0 为整树遍历模式，
+                # 115 在该模式下无视 cid（恒回根目录），仅允许前端显式指定
+                cur = 0 if str(params.get("cur", "1")) == "0" else 1
+                qs = urlencode({
+                    "aid": 1, "cid": cid, "limit": limit, "offset": offset,
+                    "show_dir": show_dir, "count_folders": 1,
+                    "cur": cur, "format": "json",
+                })
+                # 大目录时 115 响应慢，列表请求单独放宽到 60s；瞬时 SSL EOF、
+                # 超时或连接重置由后端自动重试，避免一次网络抖动中断整个扫描。
+                body, _ = _115_raw_with_retry(
+                    FILES_API_URL + "?" + qs, cookie, timeout=60,
+                    stage="读取115目录失败", retries=2)
+                self._send(body)
+            elif path == "/api115/dup/delete":
+                # 文件去重：批量删除进回收站（rb/delete，可恢复），fids ≤200 纯数字
+                cookie = params.get("cookie", "")
+                fids = params.get("fids") or []
+                if not isinstance(fids, list):
+                    fids = [fids]
+                fids = [str(f).strip() for f in fids if str(f).strip()]
+                if not fids:
+                    return self._send_error("fids 为空")
+                if len(fids) > 200:
+                    return self._send_error("单次最多删除 200 个文件")
+                for f in fids:
+                    if not re.fullmatch(r"\d{1,20}", f):
+                        return self._send_error("非法的文件 id")
+                form = {"ignore_warn": "1"}
+                for i, f in enumerate(fids):
+                    form["fid[%d]" % i] = f
+                body, _ = fetch("https://webapi.115.com/rb/delete",
+                                urlencode(form).encode("utf-8"),
+                                cookie=cookie, extra_headers=WEB_UA)
+                self._send(body)
+            elif path == "/api115/notify/send":
+                try:
+                    stage = str(params.get("stage") or "").strip().lower()
+                    if stage not in ("start", "progress", "success", "error", "attention", "test"):
+                        stage = ""
+                    notify = _resolved_notify_config(params.get("notify") or {})
+                    if stage == "test":
+                        result = send_task_notification(
+                            notify, params.get("title") or "115 智能托管",
+                            params.get("content") or "通知测试成功，本机后端可以正常发送消息。",
+                            "success", url="")
+                    else:
+                        # 页面当前启用的通知配置立即成为队列发送配置，避免消息已入队
+                        # 但后台仍读取旧的 disabled 配置，直到用户再次点保存才集中补发。
+                        _save_notify_config(notify)
+                        result = queue_notification(
+                            notify, params.get("title") or "115 智能托管",
+                            params.get("content") or "任务状态已更新。", stage,
+                            "manual_task", "")
+                    self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+                except (ValueError, HTTPError, URLError) as exc:
+                    return self._send_error(("通知发送失败：" + str(exc))[:180])
+            elif path == "/api115/notify/config":
+                action = str(params.get("action") or "load")
+                if action == "save":
+                    _save_notify_config(params.get("notify") or {})
+                    result = {"state": 1, "notify": _masked_notify_config()}
+                elif action == "clear":
+                    try:
+                        os.remove(NOTIFY_CONFIG_FILE)
+                    except FileNotFoundError:
+                        pass
+                    # 清除配置的同时取消队列里未发送的通知，
+                    # 避免日后重新开启时把过期消息补发出去。
+                    with NOTIFY_LOCK, _notify_db() as db:
+                        db.execute("""UPDATE notices SET status='cancelled',updated_at=?
+                            WHERE status IN ('pending','retrying')""", (time.time(),))
+                        db.commit()
+                    result = {"state": 1, "notify": {}}
+                else:
+                    result = {"state": 1, "notify": _masked_notify_config()}
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/notify/records":
+                result = {"state": 1, "records": notification_records(params.get("limit") or 100),
+                          "summary": notification_summary(params.get("days") or 1)}
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/notify/retry":
+                notice_id = str(params.get("notice_id") or "")
+                if not re.fullmatch(r"N[0-9-]+[A-F0-9]+", notice_id):
+                    return self._send_error("通知编号无效")
+                if not retry_notification(notice_id):
+                    return self._send_error("没有找到可重发的通知（仅失败或重试中的通知可以重发）")
+                self._send(json.dumps({"state": 1, "notice_id": notice_id}, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/notify/report":
+                # v59 起仅保留日报；days 参数兼容旧前端，忽略其取值。
+                config = _load_notify_config()
+                result = queue_task_report(config, "manual_report")
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/notify/task-run":
+                stats = params.get("stats") if isinstance(params.get("stats"), dict) else {}
+                safe = {key: max(0, min(int(stats.get(key) or 0), 1000000)) for key in
+                        ("scanned", "recognized", "renamed", "moved", "subtitles",
+                         "cleaned", "success", "failed", "attention_count")}
+                record_task_run(safe, str(params.get("mode") or "manual")[:20],
+                                max(0, min(float(params.get("duration_seconds") or 0), 86400)))
+                self._send(b'{"state":1}')
+            elif path == "/api115/diagnostic/export":
+                result = build_diagnostic_zip(params)
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/failures/list":
+                result = {"state": 1, "records": _failure_rows(params.get("limit") or 100,
+                                                                  bool(params.get("include_resolved")))}
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/failures/retry-group":
+                retry_record = _failure_get(str(params.get("failure_id") or ""))
+                try:
+                    result = retry_failure_group(params)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:180])
+                _notify_failure_retry_result(result, [retry_record] if retry_record else [],
+                                             automatic=False)
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/failures/retry":
+                retry_record = _failure_get(str(params.get("failure_id") or ""))
+                try:
+                    result = retry_failure_record(params)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:300])
+                _notify_failure_retry_result(result, [retry_record] if retry_record else [],
+                                             automatic=False)
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/failures/reconcile":
+                try:
+                    result = reconcile_failure_records(params)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:180])
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/failures/clear":
+                count = _clear_failure_records(resolved_only=params.get("all") is not True)
+                self._send(json.dumps({"state": 1, "cleared": count},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/preview":
+                # 同步版本保留给单条重新匹配等小请求；整目录识别请走 preview/start。
+                try:
+                    result = run_tmdb_preview(params)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:180])
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/preview/start":
+                try:
+                    job_id = _start_preview_job(params)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:240])
+                self._send(json.dumps({"state": 1, "job_id": job_id}, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/preview/status":
+                job_id = str(params.get("job_id") or "")
+                with PREVIEW_JOB_LOCK:
+                    job = PREVIEW_JOBS.get(job_id)
+                    if not job:
+                        return self._send_error("识别任务不存在或已过期")
+                    result = {key: value for key, value in job.items() if key != "cancelled"}
+                    # 结束的任务不立即删除：响应若在切后台时丢失，前端重试仍能取回结果。
+                    # 过期任务在下次 start 时按 updated_at 清理。
+                self._send(json.dumps(dict({"state": 1, "job_id": job_id}, **result),
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/preview/cancel":
+                job_id = str(params.get("job_id") or "")
+                with PREVIEW_JOB_LOCK:
+                    job = PREVIEW_JOBS.get(job_id)
+                    if job:
+                        job["cancelled"] = True
+                        job["updated_at"] = time.time()
+                self._send(json.dumps({"state": 1, "cancelled": bool(job)},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/search":
+                # 手动纠错用：按标题搜索 TMDB，返回精简结果供用户挑选；不发送 115 CK。
+                token = str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip()
+                query = str(params.get("query") or "").strip()
+                media_type = str(params.get("media_type") or "").strip().lower()
+                language = str(params.get("language") or "zh-CN").strip() or "zh-CN"
+                year = str(params.get("year") or "").strip()
+                try:
+                    if not query:
+                        raise ValueError("请输入要搜索的影视剧名")
+                    # 直查分支：TMDB 链接（类型取自链接）或纯数字 ID（类型取自下拉）。
+                    direct_type, direct_id, _ = _parse_tmdb_target(
+                        query, "movie" if media_type == "movie" else "tv")
+                    if direct_id:
+                        lookup_type = direct_type or ("movie" if media_type == "movie" else "tv")
+                        entry = _tmdb_get("%s/%s" % (lookup_type, direct_id), token,
+                                          {"language": language})
+                        name_key = "title" if lookup_type == "movie" else "name"
+                        orig_key = "original_title" if lookup_type == "movie" else "original_name"
+                        date_key = "release_date" if lookup_type == "movie" else "first_air_date"
+                        results = [{
+                            "id": entry.get("id"),
+                            "media_type": lookup_type,
+                            "title": entry.get(name_key) or entry.get(orig_key) or "",
+                            "original_title": entry.get(orig_key) or "",
+                            "year": str(entry.get(date_key) or "")[:4],
+                            "overview": str(entry.get("overview") or "")[:240],
+                            "poster": entry.get("poster_path") or "",
+                            "popularity": entry.get("popularity") or 0,
+                        }]
+                        return self._send(json.dumps(
+                            {"state": 1, "results": results, "direct": True},
+                            ensure_ascii=False).encode("utf-8"))
+                    # 电影走 movie 库；电视剧与动漫同属 tv 库。
+                    search_type = "movie" if media_type == "movie" else "tv"
+                    year_hint = year if re.fullmatch(r"(?:19|20)\d{2}", year) else ""
+                    multilingual = _tmdb_search_multilingual(
+                        query, search_type, token, language, year_hint)
+                    results = []
+                    name_key = "title" if search_type == "movie" else "name"
+                    orig_key = "original_title" if search_type == "movie" else "original_name"
+                    date_key = "release_date" if search_type == "movie" else "first_air_date"
+                    for entry in multilingual[:10]:
+                        results.append({
+                            "id": entry.get("id"),
+                            "media_type": search_type,
+                            "title": entry.get(name_key) or entry.get(orig_key) or "",
+                            "original_title": entry.get(orig_key) or "",
+                            "year": str(entry.get(date_key) or "")[:4],
+                            "overview": str(entry.get("overview") or "")[:240],
+                            "poster": entry.get("poster_path") or "",
+                            "popularity": entry.get("popularity") or 0,
+                            "matched_alias": entry.get("_matched_alias") or "",
+                            "matched_language": entry.get("_matched_language") or "",
+                            "aliases": (entry.get("_aliases") or [])[:12],
+                        })
+                    self._send(json.dumps({"state": 1, "results": results},
+                                          ensure_ascii=False).encode("utf-8"))
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:180])
+            elif path == "/api115/tmdb/scan/start":
+                try:
+                    job_id = _start_manual_scan(params)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:240])
+                self._send(json.dumps({"state": 1, "job_id": job_id}, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/scan/status":
+                job_id = str(params.get("job_id") or "")
+                with SCAN_JOB_LOCK:
+                    job = SCAN_JOBS.get(job_id)
+                    if not job:
+                        return self._send_error("扫描任务不存在或已过期")
+                    result = {key: value for key, value in job.items() if key != "cancelled"}
+                self._send(json.dumps(dict({"state": 1, "job_id": job_id}, **result),
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/scan/cancel":
+                job_id = str(params.get("job_id") or "")
+                with SCAN_JOB_LOCK:
+                    job = SCAN_JOBS.get(job_id)
+                    if job:
+                        job["cancelled"] = True
+                        job["updated_at"] = time.time()
+                self._send(json.dumps({"state": 1, "cancelled": bool(job)},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/rename":
+                DIR_CACHE_LOCAL.items = {}
+                DIR_CACHE_LOCAL.verified = {}
+                # 批量重命名：执行前再次验证 id、名称、扩展名，防止路径与扩展名被改写。
+                cookie = str(params.get("cookie") or "")
+                items = params.get("items") or []
+                if not cookie:
+                    return self._send_error("CK 为空")
+                if not isinstance(items, list) or not items:
+                    return self._send_error("没有待重命名项目")
+                if len(items) > 100:
+                    return self._send_error("单次最多重命名 100 个文件")
+                form = {}
+                valid_items = []
+                for item in items:
+                    fid = str((item or {}).get("fid") or "").strip()
+                    original = os.path.basename(str((item or {}).get("original") or ""))
+                    new_name = str((item or {}).get("new_name") or "").strip()
+                    if not re.fullmatch(r"\d{1,20}", fid):
+                        return self._send_error("非法的文件 id")
+                    if not new_name or len(new_name) > 255 or _safe_media_name(new_name) != new_name:
+                        return self._send_error("新文件名包含非法字符或超过 255 字符")
+                    old_ext = os.path.splitext(original)[1].lower()
+                    new_ext = os.path.splitext(new_name)[1].lower()
+                    if old_ext not in VIDEO_EXTS or old_ext != new_ext:
+                        return self._send_error("重命名必须保留原视频扩展名")
+                    form["files_new_name[%s]" % fid] = new_name
+                    valid_items.append((item, original, new_name))
+                try:
+                    body, _ = fetch("https://webapi.115.com/files/batch_rename",
+                                    urlencode(form).encode("utf-8"), timeout=30,
+                                    cookie=cookie, extra_headers=WEB_UA)
+                    upstream = json.loads(body.decode("utf-8"))
+                    if not upstream.get("state"):
+                        raise ValueError(upstream.get("error_msg") or upstream.get("message") or
+                                         upstream.get("error") or "115 批量重命名失败")
+                    response = {"state": 1, "success": len(valid_items), "failed": 0,
+                                "results": [{"fid": str(item.get("fid") or ""), "state": 1,
+                                             "new_name": new_name}
+                                            for item, original, new_name in valid_items]}
+                    if params.get("include_subtitles") is not False:
+                        subtitle_results = []
+                        for item, original, new_name in valid_items:
+                            subtitle_results.extend(_rename_sidecars(
+                                cookie, str((item or {}).get("source_cid") or ""),
+                                original, new_name, None,
+                                params.get("subtitle_keep_language") is not False,
+                                params.get("subtitle_keep_type") is not False))
+                        response["subtitle_results"] = subtitle_results
+                except Exception as exc:
+                    message = _scrub_diagnostic_text(exc)[:300] or type(exc).__name__
+                    failed_results = []
+                    failure_context = {
+                        "include_subtitles": params.get("include_subtitles") is not False,
+                        "subtitle_keep_language": params.get("subtitle_keep_language") is not False,
+                        "subtitle_keep_type": params.get("subtitle_keep_type") is not False}
+                    for item, original, new_name in valid_items:
+                        failure_id = _save_failure_record(item, "rename", message, "manual",
+                                                          failure_context)
+                        failed_results.append({"fid": str(item.get("fid") or ""), "state": 0,
+                                               "message": message, "failure_id": failure_id})
+                    response = {"state": 1, "success": 0, "failed": len(failed_results),
+                                "results": failed_results, "message": message}
+                self._send(json.dumps(response, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/organize":
+                DIR_CACHE_LOCAL.items = {}
+                DIR_CACHE_LOCAL.verified = {}
+                cookie = str(params.get("cookie") or "")
+                items = params.get("items") or []
+                movie_cid = str(params.get("movie_cid") or "")
+                tv_cid = str(params.get("tv_cid") or "")
+                anime_cid = str(params.get("anime_cid") or "")
+                if not cookie or not isinstance(items, list) or not items:
+                    return self._send_error("缺少 CK 或待整理项目")
+                if not re.fullmatch(r"\d{1,20}", movie_cid) or not re.fullmatch(r"\d{1,20}", tv_cid):
+                    return self._send_error("电影或剧集目标目录无效")
+                if anime_cid and not re.fullmatch(r"\d{1,20}", anime_cid):
+                    return self._send_error("动漫目标目录无效")
+                check_params = dict(params)
+                check_params["items"] = items
+                check = _target_conflict_check(cookie, items, check_params, source="manual_execute")
+                if check.get("target_check_error") or check.get("target_conflicts"):
+                    conflicts = check.get("target_conflicts") or []
+                    message = check.get("target_check_error") or "目标目录已存在相同资源，整理已暂停"
+                    response = {"state": 1, "success": 0, "failed": len(items), "results": [],
+                                "conflict_pause": True, "target_check_run_id": check.get("target_check_run_id"),
+                                "target_check_error": check.get("target_check_error", ""),
+                                "target_conflicts": conflicts, "message": message}
+                    return self._send(json.dumps(response, ensure_ascii=False).encode("utf-8"))
+                # 待整理目录根：空目录清理的保护区，永不删除
+                keep_cids = params.get("keep_cids")
+                if not isinstance(keep_cids, list) or len(keep_cids) > 50:
+                    keep_cids = []
+                keep_cids = [str(c).strip() for c in keep_cids
+                             if re.fullmatch(r"\d{1,20}", str(c).strip())]
+                result = organize_tmdb_items(
+                    cookie, items, movie_cid, tv_cid, anime_cid or None,
+                    params.get("movie_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+                    params.get("tv_folder_template") or DEFAULT_MEDIA_FOLDER_TEMPLATE,
+                    params.get("season_folder_template") or DEFAULT_SEASON_FOLDER_TEMPLATE,
+                    params.get("include_subtitles") is not False,
+                    keep_cids=keep_cids,
+                    subtitle_keep_language=params.get("subtitle_keep_language") is not False,
+                    subtitle_keep_type=params.get("subtitle_keep_type") is not False)
+                # 整批整理结束后统一通知媒体库刷新对应目标目录
+                media_refresh_after_batch(result, {
+                    "movie_path": params.get("movie_path") or "",
+                    "tv_path": params.get("tv_path") or "",
+                    "anime_path": params.get("anime_path") or ""}, "手动整理")
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/media_hook/config":
+                action = str(params.get("action") or "load")
+                try:
+                    if action == "save":
+                        _save_media_hook_config(params.get("hook") or {})
+                    elif action == "clear":
+                        if os.path.exists(MEDIA_HOOK_CONFIG_FILE):
+                            os.remove(MEDIA_HOOK_CONFIG_FILE)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:180])
+                self._send(json.dumps({"state": 1, "hook": _masked_media_hook_config()},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/media_hook/refresh":
+                # 手动/外部触发：paths 为空时用最近一次整理的目标目录
+                hook_cfg = dict(_load_media_hook_config())
+                override = params.get("hook")
+                if isinstance(override, dict):
+                    hook_cfg.update({k: v for k, v in override.items() if v not in (None, "")})
+                hook_cfg["enabled"] = True
+                paths = params.get("paths")
+                if not isinstance(paths, list) or not paths:
+                    return self._send_error("没有需要刷新的目录")
+                result = trigger_media_refresh([str(x) for x in paths[:50]], hook_cfg)
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/undo":
+                # 撤销整理：undo_log.json 只含操作明细，不含 cookie；默认撤销最近一批。
+                cookie = str(params.get("cookie") or "")
+                if not cookie:
+                    return self._send_error("CK 为空")
+                batch_id = str(params.get("batch_id") or "").strip()
+                if batch_id and not re.fullmatch(r"[0-9a-f]{1,32}", batch_id):
+                    return self._send_error("无效的批次 id")
+                try:
+                    result = undo_tmdb_batch(cookie, batch_id)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:180])
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/auto/start":
+                try:
+                    config = _validate_auto_config(params)
+                except ValueError as exc:
+                    return self._send_error(str(exc))
+                interval = config["interval_minutes"]
+                old_stop = None
+                with AUTO_LOCK:
+                    old_stop = AUTO_JOB.get("stop")
+                    stop_event = threading.Event()
+                    next_run = time.time() if params.get("run_now", True) else time.time() + interval * 60
+                    AUTO_JOB.update({"enabled": True, "running": False, "config": config,
+                                     "next_run": next_run,
+                                     "last_run": None, "last_result": None, "started_at": None,
+                                     "stop": stop_event, "watch_pending_trigger": False})
+                if old_stop:
+                    old_stop.set()
+                _persist_auto_job(True, config, next_run)
+                threading.Thread(target=_auto_worker, args=(stop_event,), daemon=True).start()
+                self._send(json.dumps({"state": 1, "enabled": True, "interval_minutes": interval,
+                                       "next_run": next_run},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/auto/stop":
+                with AUTO_LOCK:
+                    stop_event = AUTO_JOB.get("stop")
+                    AUTO_JOB.update({"enabled": False, "next_run": None, "config": None,
+                                     "watch_pending_trigger": False})
+                if stop_event:
+                    stop_event.set()
+                _persist_auto_job(False)
+                self._send(b'{"state":1,"enabled":false}')
+            elif path == "/api115/tmdb/watch/start":
+                # 目录体积监听自己的开关，跟"定时自动整理"完全独立：不要求
+                # AUTO_JOB["enabled"]，可以单独开启/更新参数。监听线程
+                # （_dir_size_watcher）本来就是常驻的，这里更新 WATCH_JOB 之后
+                # 它下一轮循环会自动读到新配置，不需要重启线程。
+                try:
+                    config = _validate_auto_config(params)
+                except ValueError as exc:
+                    return self._send_error(str(exc))
+                with AUTO_LOCK:
+                    WATCH_JOB.update({"enabled": True, "config": config})
+                _persist_watch_job(True, config)
+                self._send(json.dumps({"state": 1, "enabled": True,
+                                       "watch_interval_seconds": config.get("watch_interval_seconds"),
+                                       "watch_active_interval_seconds":
+                                           config.get("watch_active_interval_seconds"),
+                                       "watch_stable_rounds": config.get("watch_stable_rounds")},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/watch/stop":
+                with AUTO_LOCK:
+                    WATCH_JOB.update({"enabled": False, "config": None})
+                _persist_watch_job(False)
+                self._send(b'{"state":1,"enabled":false}')
+            elif path == "/api115/tmdb/auto/interval":
+                try:
+                    interval = int(params.get("interval_minutes"))
+                except (TypeError, ValueError):
+                    return self._send_error("自动扫描间隔无效")
+                if interval < 1 or interval > 10080:
+                    return self._send_error("扫描间隔必须在 1 分钟到 7 天之间")
+                with AUTO_LOCK:
+                    if not AUTO_JOB.get("enabled") or not isinstance(AUTO_JOB.get("config"), dict):
+                        return self._send_error("定时自动整理尚未开启")
+                    config = dict(AUTO_JOB["config"])
+                    config["interval_minutes"] = interval
+                    for key in ("client_timezone", "client_utc_offset_minutes", "client_time_ms"):
+                        if key in params:
+                            config[key] = params[key]
+                    next_run = time.time() + interval * 60
+                    AUTO_JOB["config"] = config
+                    AUTO_JOB["next_run"] = next_run
+                _persist_auto_job(True, config, next_run)
+                self._send(json.dumps({"state": 1, "enabled": True,
+                                       "interval_minutes": interval, "next_run": next_run},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/auto/status":
+                with AUTO_LOCK:
+                    result = {key: AUTO_JOB.get(key) for key in
+                              ("enabled", "running", "next_run", "last_run", "last_result")}
+                    watch_config = WATCH_JOB.get("config") or {}
+                    result["watch_enabled"] = bool(WATCH_JOB.get("enabled"))
+                    result["watch_interval_seconds"] = watch_config.get("watch_interval_seconds")
+                    result["watch_active_interval_seconds"] = watch_config.get("watch_active_interval_seconds")
+                    result["watch_stable_rounds"] = watch_config.get("watch_stable_rounds")
+                result["state"] = 1
+                self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/auto/run":
+                with AUTO_LOCK:
+                    config = dict(AUTO_JOB.get("config") or {})
+                    running = AUTO_JOB.get("running")
+                if running:
+                    return self._send_error("自动整理任务正在运行")
+                if config and AUTO_JOB.get("enabled"):
+                    # 前端会附带当前表单配置；立即扫描时同步更新后续定时任务。
+                    if params.get("source_cids") or params.get("source_cid"):
+                        try:
+                            config = _validate_auto_config(params)
+                        except ValueError as exc:
+                            return self._send_error(str(exc))
+                    with AUTO_LOCK:
+                        AUTO_JOB["config"] = config
+                        AUTO_JOB["next_run"] = time.time()
+                    _persist_auto_job(True, config, time.time())
+                else:
+                    try:
+                        config = _validate_auto_config(params)
+                    except ValueError as exc:
+                        return self._send_error(str(exc))
+                    with AUTO_LOCK:
+                        if AUTO_JOB.get("running"):
+                            return self._send_error("自动整理任务正在运行")
+                        AUTO_JOB["running"] = True
+                    threading.Thread(target=_run_once_worker, args=(config,), daemon=True).start()
+                self._send(json.dumps({"state": 1, "message": "已安排立即扫描"},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/auto/cancel":
+                # 注意：这个接口专门用来打断正在跑的整理任务，所以不能放进
+                # ORGANIZE_EXEC_PATHS——那样会先去抢 ORGANIZE_EXEC_LOCK，
+                # 而这把锁正被要取消的任务本身占着，会直接卡死取消请求。
+                with AUTO_LOCK:
+                    is_running = bool(AUTO_JOB.get("running"))
+                    if is_running:
+                        AUTO_JOB["cancel_requested"] = True
+                if not is_running:
+                    return self._send_error("当前没有正在运行的整理任务")
+                self._send(json.dumps({"state": 1, "message": "已请求取消，正在停止当前任务"},
+                                      ensure_ascii=False).encode("utf-8"))
+            else:  # /api115/logout
+                # 踢指定设备下线：前端 POST 过来，后端内部用 GET + 查询参数转发
+                cookie = params.get("cookie", "")
+                ssoent = params.get("ssoent", "")
+                url = ("https://passportapi.115.com/app/1.0/web/1.0/logout/mange?"
+                       + urlencode({"ssoent": ssoent}))
+                body, _ = fetch(url, cookie=cookie)
+                self._send(body)
+        except Exception as e:
+            detail = str(e)[:240] if path == "/api115/dup/list" else type(e).__name__
+            _record_diagnostic("error", "http_post", detail, {"path": path})
+            # 只回显异常类型名，避免异常文本里夹带上游 URL / 敏感信息
+            if path == "/api115/result":
+                self._send_error(f"获取 cookie 失败: {type(e).__name__}")
+            elif path == "/api115/dup/list":
+                self._send_error(detail)
+            else:
+                self._send_error(f"转发 115 失败: {type(e).__name__}")
+
+    def _serve_static(self, path):
+        if path in ("/", ""):
+            path = "/index.html"
+        # 白名单：只允许界面文件，数据库/配置（含 CK、令牌）一律 404
+        rel = path.lstrip("/")
+        fpath = os.path.realpath(os.path.join(RES_DIR, rel))
+        in_base_dir = fpath.startswith(os.path.realpath(RES_DIR) + os.sep)
+        if rel not in STATIC_WHITELIST or not in_base_dir or not os.path.isfile(fpath):
+            self._send(b"404 Not Found", "text/plain; charset=utf-8", 404)
+            return
+        ext = os.path.splitext(fpath)[1].lower()
+        ctype = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml",
+            ".json": "application/json; charset=utf-8",
+            ".webmanifest": "application/manifest+json",
+        }.get(ext, "application/octet-stream")
+        with open(fpath, "rb") as f:
+            # _send 已统一返回 Cache-Control: no-store，版本入口不会被长期缓存。
+            self._send(f.read(), ctype)
+
+
+if __name__ == "__main__":
+    # 安全要求：必须只绑定 127.0.0.1（本机回环），严禁改为 0.0.0.0 或其它地址，
+    # 否则局域网内任何设备都能访问本代理并调用 /api115/* 接口，CK 将暴露给网络。
+    # 端口占用时自动向后找空闲端口（最多 20 个），并同步更新来源白名单，
+    # 否则换端口后页面调 /api115/* 会被来源校验拒绝（403）。
+    try:  # Windows 控制台中文输出
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    if LAN_MODE:
+        LAN_PASSWORD = _load_lan_password(CLI["password"])
+    _load_persisted_diagnostics()
+    _record_diagnostic("info", "startup", "后端已启动 v%d" % PROXY_VERSION)
+    server = None
+    actual_port = PORT
+    for candidate in range(PORT, PORT + PORT_FALLBACK_RANGE):
+        try:
+            server = LocalHTTPServer(("0.0.0.0" if LAN_MODE else "127.0.0.1", candidate), Handler)
+            actual_port = candidate
+            break
+        except OSError:
+            continue
+    if server is None:
+        print(f"端口 {PORT}~{PORT + PORT_FALLBACK_RANGE - 1} 全部被占用，请稍后再试")
+        sys.exit(1)
+    if actual_port != PORT:
+        ALLOWED_ORIGINS.clear()
+        ALLOWED_ORIGINS.update(_build_allowed_origins(actual_port))
+        print(f"端口 {PORT} 被占用，已自动改用 {actual_port}")
+    # 候补端口构造失败时会触发清理；成功绑定后再重置本次运行的停止标志。
+    SERVER_STOPPING.clear()
+    NOTIFY_STOP.clear()
+    DIR_WATCH_STOP.clear()
+    _migrate_notify_config_v55()
+    _migrate_notices_v58()
+    _migrate_notices_v84()
+    threading.Thread(target=_notification_service_worker, daemon=True).start()
+    threading.Thread(target=_dir_size_watcher, daemon=True).start()
+    restored_auto = _restore_auto_job()
+    restored_watch = _restore_watch_job()
+    print(f"115CK 后端 v{PROXY_VERSION} · 支持快速关闭")
+    if restored_auto:
+        print("已恢复上次的定时自动整理任务")
+    if restored_watch:
+        print("已恢复上次的目录体积监听配置")
+    print(f"服务已启动：http://localhost:{actual_port}")
+    if LAN_MODE:
+        print("局域网模式已开启，同一 Wi-Fi/路由器下的手机、平板、其它电脑可访问：")
+        for _ip in _local_ips():
+            print(f"    http://{_ip}:{actual_port}")
+        print(f"局域网访问密码：{LAN_PASSWORD}")
+        print(f"（本机访问无需密码；密码保存在 {LAN_CONFIG_FILE}，可用 --password 新密码 修改）")
+        print("提示：首次运行若弹出 Windows 防火墙提示，请选择“允许专用网络”")
+    print("在浏览器中打开上面的地址即可（Ctrl+C 停止）")
+    if CLI["browser"]:
+        try:
+            import webbrowser
+            webbrowser.open(f"http://localhost:{actual_port}")
+        except Exception:
+            pass
+    try:
+        server.serve_forever(poll_interval=0.05)
+    except KeyboardInterrupt:
+        print("\n已停止")
+    finally:
+        NOTIFY_STOP.set()
+        NOTIFY_WAKE.set()
+        DIR_WATCH_STOP.set()
+        server.server_close()
+        print("后端已关闭，端口已释放")
