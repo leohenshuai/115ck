@@ -1887,6 +1887,10 @@
     errBox.textContent = "";
     submitBtn.disabled = true;
     var done = function () { submitBtn.disabled = false; };
+    if (!(window.crypto && window.crypto.subtle)) {
+      errBox.textContent = "当前网址不是 HTTPS，浏览器禁用了加密功能。请改用 https:// 开头的地址（局域网模式启动后窗口里会显示），或在运行后端的电脑上用 localhost 访问。";
+      done(); return;
+    }
     if (!isSetUp()) {
       if (p1.length < 6) { errBox.textContent = "主密码至少 6 位"; done(); return; }
       if (p1 !== p2) { errBox.textContent = "两次输入的密码不一致"; done(); return; }

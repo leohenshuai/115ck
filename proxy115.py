@@ -40,7 +40,7 @@ from urllib.error import HTTPError, URLError
 
 def _parse_cli(argv):
     """兼容旧用法 `proxy115.py 9000`，并新增 --lan / --port / --no-browser。"""
-    opts = {"port": 8090, "lan": False, "browser": False, "password": None}
+    opts = {"port": 8090, "lan": False, "browser": False, "password": None, "http": False}
     if getattr(sys, "frozen", False):  # Windows exe 默认：局域网模式 + 自动打开浏览器
         opts["lan"] = True
         opts["browser"] = True
@@ -51,6 +51,8 @@ def _parse_cli(argv):
             opts["lan"] = True
         elif a == "--local":
             opts["lan"] = False
+        elif a == "--http":
+            opts["http"] = True
         elif a == "--no-browser":
             opts["browser"] = False
         elif a == "--open":
@@ -105,8 +107,12 @@ WEB_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 
 # ---- 来源校验：只允许本机页面（本服务自己提供的页面）调用 /api115/* ----
 # 防止你浏览器里同时打开的其它网页，趁代理在跑偷偷 fetch 这些接口。
+TLS_ON = False  # 局域网模式默认启用 HTTPS（自签名证书），否则浏览器在 http://IP 下禁用 crypto.subtle，主密码无法设置
+
+
 def _build_allowed_origins(port):
-    return {f"http://localhost:{port}", f"http://127.0.0.1:{port}"}
+    scheme = "https" if TLS_ON else "http"
+    return {f"{scheme}://localhost:{port}", f"{scheme}://127.0.0.1:{port}"}
 
 
 ALLOWED_ORIGINS = _build_allowed_origins(PORT)
@@ -1904,7 +1910,7 @@ def _origin_matches_host(origin, host_header):
         parsed = urlparse(origin)
     except ValueError:
         return False
-    return parsed.scheme == "http" and parsed.netloc.lower() == host_header.strip().lower()
+    return parsed.scheme == ("https" if TLS_ON else "http") and parsed.netloc.lower() == host_header.strip().lower()
 
 
 def _has_allowed_source(headers):
@@ -1978,6 +1984,58 @@ def _local_ips():
     except OSError:
         pass
     return ips
+
+
+CERT_FILE = os.path.join(BASE_DIR, "lan_cert.pem")
+KEY_FILE = os.path.join(BASE_DIR, "lan_key.pem")
+
+
+def _ensure_self_signed_cert():
+    """生成/复用自签名证书（含本机所有局域网 IP）。成功返回 True。需要 cryptography 库。"""
+    try:
+        import datetime
+        import ipaddress
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+    except Exception:
+        return False
+    wanted_ips = {"127.0.0.1"} | set(_local_ips())
+    try:
+        if os.path.isfile(CERT_FILE) and os.path.isfile(KEY_FILE):
+            with open(CERT_FILE, "rb") as f:
+                cert = x509.load_pem_x509_certificate(f.read())
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            have = {str(i) for i in san.get_values_for_type(x509.IPAddress)}
+            now = datetime.datetime.now(datetime.timezone.utc)
+            if wanted_ips <= have and cert.not_valid_after_utc > now + datetime.timedelta(days=30):
+                return True
+    except Exception:
+        pass
+    try:
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "115CK local")])
+        sans = [x509.DNSName("localhost"), x509.DNSName(socket.gethostname())]
+        sans += [x509.IPAddress(ipaddress.ip_address(i)) for i in sorted(wanted_ips)]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=3650))
+                .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .sign(key, hashes.SHA256()))
+        with open(KEY_FILE, "wb") as f:
+            f.write(key.private_bytes(serialization.Encoding.PEM,
+                                      serialization.PrivateFormat.PKCS8,
+                                      serialization.NoEncryption()))
+        with open(CERT_FILE, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        return True
+    except Exception as e:
+        print("生成证书失败：", type(e).__name__)
+        return False
 
 
 LAN_LOGIN_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -5497,8 +5555,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.send_response(303)
                 self.send_header("Location", "/")
-                self.send_header("Set-Cookie", "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"
-                                 % (LAN_COOKIE_NAME, sid))
+                self.send_header("Set-Cookie", "%s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000%s"
+                                 % (LAN_COOKIE_NAME, sid, "; Secure" if TLS_ON else ""))
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -6455,6 +6513,14 @@ if __name__ == "__main__":
         pass
     if LAN_MODE:
         LAN_PASSWORD = _load_lan_password(CLI["password"])
+        if not CLI["http"]:
+            if _ensure_self_signed_cert():
+                TLS_ON = True
+            else:
+                print("警告：无法启用 HTTPS（缺少 cryptography 库），将使用 HTTP。")
+                print("      HTTP 下手机/其它电脑无法设置主密码，请用 pip install cryptography 后重试。")
+        ALLOWED_ORIGINS.clear()
+        ALLOWED_ORIGINS.update(_build_allowed_origins(PORT))
     _load_persisted_diagnostics()
     _record_diagnostic("info", "startup", "后端已启动 v%d" % PROXY_VERSION)
     server = None
@@ -6469,6 +6535,14 @@ if __name__ == "__main__":
     if server is None:
         print(f"端口 {PORT}~{PORT + PORT_FALLBACK_RANGE - 1} 全部被占用，请稍后再试")
         sys.exit(1)
+    if TLS_ON:
+        import ssl
+        _ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        _ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        _ctx.load_cert_chain(CERT_FILE, KEY_FILE)
+        # 握手放到各请求线程里做，避免坏客户端卡住 accept 循环
+        server.socket = _ctx.wrap_socket(server.socket, server_side=True,
+                                         do_handshake_on_connect=False)
     if actual_port != PORT:
         ALLOWED_ORIGINS.clear()
         ALLOWED_ORIGINS.update(_build_allowed_origins(actual_port))
@@ -6489,19 +6563,22 @@ if __name__ == "__main__":
         print("已恢复上次的定时自动整理任务")
     if restored_watch:
         print("已恢复上次的目录体积监听配置")
-    print(f"服务已启动：http://localhost:{actual_port}")
+    _scheme = "https" if TLS_ON else "http"
+    print(f"服务已启动：{_scheme}://localhost:{actual_port}")
     if LAN_MODE:
         print("局域网模式已开启，同一 Wi-Fi/路由器下的手机、平板、其它电脑可访问：")
         for _ip in _local_ips():
-            print(f"    http://{_ip}:{actual_port}")
+            print(f"    {_scheme}://{_ip}:{actual_port}")
         print(f"局域网访问密码：{LAN_PASSWORD}")
         print(f"（本机访问无需密码；密码保存在 {LAN_CONFIG_FILE}，可用 --password 新密码 修改）")
         print("提示：首次运行若弹出 Windows 防火墙提示，请选择“允许专用网络”")
+        if TLS_ON:
+            print("提示：使用自签名 HTTPS 证书，浏览器首次会提示“不安全/证书无效”，点“高级 → 继续访问”即可（这是正常的）")
     print("在浏览器中打开上面的地址即可（Ctrl+C 停止）")
     if CLI["browser"]:
         try:
             import webbrowser
-            webbrowser.open(f"http://localhost:{actual_port}")
+            webbrowser.open(f"{_scheme}://localhost:{actual_port}")
         except Exception:
             pass
     try:
