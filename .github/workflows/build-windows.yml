@@ -16,7 +16,7 @@ jobs:
       - name: Build exe
         shell: cmd
         run: |
-          python -m pip install --upgrade pip pyinstaller
+          python -m pip install --upgrade pip pyinstaller cryptography
           python -m PyInstaller --noconfirm --clean --onefile --console --name 115CK --icon icon.ico --add-data "index.html;." --add-data "sw.js;." --add-data "manifest.webmanifest;." --add-data "icon-192.png;." --add-data "icon-512.png;." --add-data "apple-touch-icon.png;." proxy115.py
       - uses: actions/upload-artifact@v4
         with:
