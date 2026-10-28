@@ -1208,6 +1208,22 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open){ height:56px; max-heig
 html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) h1{ margin:0; line-height:1; padding-right:48px; }
 html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; width:34px; height:34px; min-height:34px; }
 
+/* ===== ios26d:智能托管分屏(每个模块独立一屏,顶部导航切换) ===== */
+#tabTmdb > .card > h2{ display:none; }
+#tabTmdb details.tm-sec{ display:none; }
+#tabTmdb details.tm-sec.tm-cur{ display:block; }
+#tabTmdb details.tm-sec > summary{ pointer-events:none; cursor:default; min-height:68px; }
+#tabTmdb details.tm-sec > summary::after{ display:none !important; }
+#tabTmdb:not([data-s="0"]) > #tmdbResultCard,
+#tabTmdb:not([data-s="0"]) > #tmdbFailureCard{ display:none !important; }
+.tm-chip{ position:relative; }
+.tm-chip.has-dot::after{ content:""; position:absolute; top:4px; right:6px; width:8px; height:8px; border-radius:50%;
+  background:#ff6259; box-shadow:0 0 0 2px rgba(12,17,28,.92); }
+
+/* 标题隐藏后收紧卡片顶部空白,导航条紧贴卡片上沿 */
+#tabTmdb > .card{ padding-top:6px; }
+.tm-nav{ margin-top:0; }
+
 </style>
 </head>
 <body>
@@ -8839,6 +8855,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
 (function(){
   "use strict";
   var root=document.documentElement;
+  var KEY="ck_tm_s";
   var META=[
     {k:"自动整理",n:"整理",s:"重命名 · 分类移动 · 字幕",i:"Auto"},
     {k:"通知设置",n:"通知",s:"推送渠道与发送时间",i:"Bell"},
@@ -8868,37 +8885,38 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     hero.appendChild(ht);
   }
 
+  var pane=document.getElementById("tabTmdb");
   var card=document.querySelector("#tabTmdb > .card");
-  if(!card)return;
-  var ds=[].slice.call(card.querySelectorAll("details.tmdb-config"));
+  if(!pane||!card)return;
+  var ds=[].slice.call(card.querySelectorAll("details.tmdb-config")).filter(function(d){return !!d.querySelector("summary");});
   if(!ds.length)return;
+
   var nav=document.createElement("div");
   nav.className="tm-nav";
-  var chips=[],st=null;
+  var chips=[];
   var h2=card.querySelector("h2");
   if(h2&&h2.parentNode)h2.parentNode.insertBefore(nav,h2.nextSibling);
   else card.insertBefore(nav,card.firstChild);
 
-  function closeOthers(d){
-    ds.forEach(function(o){
-      if(o!==d&&o.open){o.dataset.q="1";o.open=false;}
-    });
-  }
-  function sync(){
-    var on=null;
-    ds.forEach(function(o,i){
-      chips[i].classList.toggle("on",o.open);
-      if(o.open&&!on)on=chips[i];
-    });
+  var cur=0;
+  function show(i,doScroll){
+    if(i<0||i>=ds.length)i=0;
+    cur=i;
+    ds.forEach(function(d,k){d.classList.toggle("tm-cur",k===i);});
+    chips.forEach(function(c,k){c.classList.toggle("on",k===i);});
+    pane.setAttribute("data-s",String(i));
+    if(i===0)chips[0].classList.remove("has-dot");
+    try{localStorage.setItem(KEY,String(i));}catch(e){}
+    var on=chips[i];
     if(on&&nav.scrollTo)nav.scrollTo({left:Math.max(0,on.offsetLeft-12),behavior:"smooth"});
-  }
-  function goto(d){
-    d.scrollIntoView({behavior:"smooth",block:"start"});
+    if(doScroll){
+      var y=card.getBoundingClientRect().top+window.pageYOffset-64;
+      if(window.pageYOffset>y)window.scrollTo({top:Math.max(0,y),behavior:"smooth"});
+    }
   }
 
-  ds.forEach(function(d){
+  ds.forEach(function(d,idx){
     var sm=d.querySelector("summary");
-    if(!sm)return;
     var raw=(sm.textContent||"").trim(),m=null;
     for(var j=0;j<META.length;j++){
       if(raw.indexOf(META[j].k)>=0){m=META[j];break;}
@@ -8918,32 +8936,43 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     sm.appendChild(ic);
     sm.appendChild(c);
     d.classList.add("tm-sec");
+    d.open=true;
     var chip=document.createElement("button");
     chip.type="button";
     chip.className="tm-chip";
     chip.textContent=m.n;
-    chip.addEventListener("click",function(){
-      if(d.open)goto(d);
-      else d.open=true;
-    });
+    chip.addEventListener("click",function(){show(idx,true);});
     nav.appendChild(chip);
     chips.push(chip);
   });
 
   card.addEventListener("toggle",function(e){
     var d=e.target;
-    if(ds.indexOf(d)<0)return;
-    if(d.open){
-      closeOthers(d);
-      clearTimeout(st);
-      st=setTimeout(function(){goto(d);},70);
-    }
-    sync();
+    if(ds.indexOf(d)>=0&&!d.open)d.open=true;
   },true);
 
-  var openNow=ds.filter(function(o){return o.open;});
-  if(openNow.length===1&&openNow[0]===ds[0]&&!/[?&]view=/.test(location.search))ds[0].open=false;
-  sync();
+  var start=0;
+  try{
+    var v=parseInt(localStorage.getItem(KEY),10);
+    if(v>=0&&v<ds.length)start=v;
+  }catch(e){}
+  try{
+    var q=new URLSearchParams(window.location.search);
+    if(q.get("tab")==="tmdb"&&q.get("view")==="notifications")start=1;
+  }catch(e){}
+  show(start,false);
+
+  var resCard=document.getElementById("tmdbResultCard");
+  if(resCard){
+    var vis=function(){return resCard.style.display!=="none";};
+    var was=vis();
+    new MutationObserver(function(){
+      var now=vis();
+      if(now&&!was&&cur!==0)chips[0].classList.add("has-dot");
+      if(!now)chips[0].classList.remove("has-dot");
+      was=now;
+    }).observe(resCard,{attributes:true,attributeFilter:["style"]});
+  }
 })();
 </script>
 
