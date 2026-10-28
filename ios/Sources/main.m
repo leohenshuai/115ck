@@ -7,6 +7,7 @@
 #include <Python.h>
 #endif
 #include <pthread.h>
+#include <math.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -137,6 +138,109 @@ static NSData *SilentWav(void) {
     return d;
 }
 
+typedef struct { float f0, f1, ms, amp, gap; } CKSeg;
+
+static NSData *CKWav(const CKSeg *s, int n) {
+    const int sr = 44100;
+    NSMutableData *pcm = [NSMutableData data];
+    for (int k = 0; k < n; k++) {
+        int len = (int)(s[k].ms * sr / 1000.0f);
+        int gap = (int)(s[k].gap * sr / 1000.0f);
+        double ph = 0;
+        for (int i = 0; i < len; i++) {
+            double t = (double)i / (double)len;
+            double f = s[k].f0 + (s[k].f1 - s[k].f0) * t;
+            ph += 2.0 * M_PI * f / sr;
+            double env = (i < 120 ? i / 120.0 : 1.0) * exp(-4.2 * t);
+            int16_t v = (int16_t)(sin(ph) * env * s[k].amp * 32000.0);
+            [pcm appendBytes:&v length:2];
+        }
+        int16_t z = 0;
+        for (int i = 0; i < gap; i++) [pcm appendBytes:&z length:2];
+    }
+    uint32_t dataLen = (uint32_t)pcm.length, riff = 36 + dataLen, fmtLen = 16, rate = sr, byteRate = sr * 2;
+    uint16_t fmt = 1, ch = 1, align = 2, bits = 16;
+    NSMutableData *d = [NSMutableData data];
+    [d appendBytes:"RIFF" length:4]; [d appendBytes:&riff length:4]; [d appendBytes:"WAVE" length:4];
+    [d appendBytes:"fmt " length:4]; [d appendBytes:&fmtLen length:4];
+    [d appendBytes:&fmt length:2]; [d appendBytes:&ch length:2];
+    [d appendBytes:&rate length:4]; [d appendBytes:&byteRate length:4];
+    [d appendBytes:&align length:2]; [d appendBytes:&bits length:2];
+    [d appendBytes:"data" length:4]; [d appendBytes:&dataLen length:4];
+    [d appendData:pcm];
+    return d;
+}
+
+@interface CKBridge : NSObject <WKScriptMessageHandler>
+@property (nonatomic, strong) NSMutableDictionary<NSString *, AVAudioPlayer *> *snd;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *gLight;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *gMedium;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *gHeavy;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *gSoft;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *gRigid;
+@property (nonatomic, strong) UISelectionFeedbackGenerator *gSel;
+@property (nonatomic, strong) UINotificationFeedbackGenerator *gNote;
+@end
+
+@implementation CKBridge
+- (void)add:(NSString *)name segs:(const CKSeg *)s n:(int)n vol:(float)v {
+    NSError *e = nil;
+    AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithData:CKWav(s, n) error:&e];
+    if (!p) return;
+    p.volume = v;
+    [p prepareToPlay];
+    self.snd[name] = p;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        self.gLight = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        self.gMedium = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        self.gHeavy = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+        self.gSoft = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleSoft];
+        self.gRigid = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleRigid];
+        self.gSel = [UISelectionFeedbackGenerator new];
+        self.gNote = [UINotificationFeedbackGenerator new];
+        self.snd = [NSMutableDictionary dictionary];
+        { CKSeg s[] = {{2400, 1700, 24, 0.9f, 0}}; [self add:@"tap" segs:s n:1 vol:0.55f]; }
+        { CKSeg s[] = {{1250, 900, 40, 0.9f, 0}}; [self add:@"tab" segs:s n:1 vol:0.6f]; }
+        { CKSeg s[] = {{760, 1180, 70, 0.9f, 0}}; [self add:@"on" segs:s n:1 vol:0.55f]; }
+        { CKSeg s[] = {{1000, 640, 70, 0.9f, 0}}; [self add:@"off" segs:s n:1 vol:0.55f]; }
+        { CKSeg s[] = {{520, 880, 110, 0.8f, 0}}; [self add:@"open" segs:s n:1 vol:0.5f]; }
+        { CKSeg s[] = {{880, 520, 100, 0.8f, 0}}; [self add:@"close" segs:s n:1 vol:0.5f]; }
+        { CKSeg s[] = {{880, 880, 70, 0.8f, 18}, {1318, 1318, 120, 0.8f, 0}}; [self add:@"success" segs:s n:2 vol:0.55f]; }
+        { CKSeg s[] = {{700, 700, 60, 0.8f, 45}, {700, 700, 60, 0.8f, 0}}; [self add:@"warn" segs:s n:2 vol:0.55f]; }
+        { CKSeg s[] = {{330, 230, 170, 0.9f, 30}, {250, 170, 210, 0.9f, 0}}; [self add:@"error" segs:s n:2 vol:0.6f]; }
+        [self.gLight prepare]; [self.gMedium prepare]; [self.gSel prepare];
+    }
+    return self;
+}
+
+- (void)haptic:(NSString *)h {
+    UIImpactFeedbackGenerator *g = nil;
+    if ([h isEqualToString:@"light"]) g = self.gLight;
+    else if ([h isEqualToString:@"medium"]) g = self.gMedium;
+    else if ([h isEqualToString:@"heavy"]) g = self.gHeavy;
+    else if ([h isEqualToString:@"soft"]) g = self.gSoft;
+    else if ([h isEqualToString:@"rigid"]) g = self.gRigid;
+    if (g) { [g impactOccurred]; [g prepare]; return; }
+    if ([h isEqualToString:@"select"]) { [self.gSel selectionChanged]; [self.gSel prepare]; return; }
+    if ([h isEqualToString:@"success"]) [self.gNote notificationOccurred:UINotificationFeedbackTypeSuccess];
+    else if ([h isEqualToString:@"warning"]) [self.gNote notificationOccurred:UINotificationFeedbackTypeWarning];
+    else if ([h isEqualToString:@"error"]) [self.gNote notificationOccurred:UINotificationFeedbackTypeError];
+}
+
+- (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m {
+    if (![m.body isKindOfClass:NSDictionary.class]) return;
+    NSString *h = m.body[@"h"], *s = m.body[@"s"];
+    if ([h isKindOfClass:NSString.class]) [self haptic:h];
+    if ([s isKindOfClass:NSString.class]) {
+        AVAudioPlayer *p = self.snd[s];
+        if (p) { p.currentTime = 0; [p play]; }
+    }
+}
+@end
+
 @interface VC : UIViewController <WKNavigationDelegate, WKUIDelegate>
 @property (nonatomic, strong) WKWebView *web;
 @property (nonatomic, strong) UILabel *tip;
@@ -152,6 +256,7 @@ static NSData *SilentWav(void) {
     self.view.backgroundColor = [UIColor colorWithRed:10/255.0 green:16/255.0 blue:32/255.0 alpha:1];
     WKWebViewConfiguration *c = [WKWebViewConfiguration new];
     c.allowsInlineMediaPlayback = YES;
+    [c.userContentController addScriptMessageHandler:[CKBridge new] name:@"ck"];
     self.web = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:c];
     self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.web.navigationDelegate = self;

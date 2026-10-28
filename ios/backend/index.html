@@ -1047,6 +1047,93 @@ select{ -webkit-appearance:none; appearance:none; font-size:15px; padding-right:
   background-repeat:no-repeat; background-position:right 16px center; background-size:12px 8px; }
 select:focus{ background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 1.5l4.5 4.5 4.5-4.5' fill='none' stroke='%2363a4ff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
 
+/* ===== ios26b:第二层(图标页签/滑动指示器/弹窗/进度/触控反馈) ===== */
+html::after{ content:""; position:fixed; top:0; left:0; right:0; height:calc(env(safe-area-inset-top) + 10px); pointer-events:none; z-index:50;
+  background:linear-gradient(180deg,#07090f 45%,rgba(7,9,15,0)); }
+
+/* 页签:图标在上文字在下 + 滑动玻璃指示器 */
+.tabs{ padding:6px; gap:2px; }
+.tab-btn{ position:relative; z-index:1; overflow:hidden; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px;
+  min-height:54px; padding:0 2px; font-size:11px; font-weight:600; letter-spacing:0; }
+.tab-btn::before{ content:""; display:block; width:23px; height:23px; background:currentColor;
+  -webkit-mask:var(--ic) center/contain no-repeat; mask:var(--ic) center/contain no-repeat; transition:transform .45s var(--g-spring); }
+.tab-btn.active::before{ transform:translateY(-1px) scale(1.12); }
+.tab-ind{ position:absolute; left:0; top:6px; bottom:6px; width:0; z-index:0; pointer-events:none; border-radius:28px;
+  background:linear-gradient(180deg,rgba(120,178,255,.5),rgba(64,126,245,.42));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.4), inset 0 -1px 0 rgba(0,0,0,.12), 0 6px 16px rgba(47,111,232,.35);
+  transition:translate .55s var(--g-spring), width .45s var(--g-spring), scale .35s var(--g-spring); }
+.tab-ind.sw{ scale:1.1 .92; }
+.tabs.has-ind .tab-btn.active{ background:transparent; box-shadow:none; }
+
+/* 触控涟漪 */
+.btn-primary,.btn-ghost,.backend-start-btn{ position:relative; overflow:hidden; }
+.fx-rip{ position:absolute; width:120px; height:120px; margin:-60px 0 0 -60px; border-radius:50%; pointer-events:none; z-index:0;
+  background:radial-gradient(circle,rgba(255,255,255,.4),rgba(255,255,255,0) 68%); scale:.2; opacity:1; animation:fx-rip .55s var(--g-ease) forwards; }
+@keyframes fx-rip{ to{ scale:2.6; opacity:0; } }
+
+/* 列表行与徽章 */
+.ck-item,.tmdb-item{ background:rgba(255,255,255,.045); border:1px solid var(--g-line); border-radius:20px;
+  transition:background .2s ease, transform .35s var(--g-spring); }
+.ck-item:active,.tmdb-item:active{ background:rgba(255,255,255,.08); transform:scale(.99); }
+.dup-g-badge,.tmdb-badge{ border-radius:999px; }
+
+/* 折叠面板 */
+details.tmdb-config{ border-radius:20px; overflow:hidden; background:rgba(255,255,255,.04); border:1px solid var(--g-line); }
+details.tmdb-config > summary{ transition:background .2s ease; }
+details.tmdb-config > summary:active{ background:rgba(255,255,255,.06); }
+details.tmdb-config > summary::after{ transition:transform .45s var(--g-spring); }
+details[open] > :not(summary){ animation:g-rise .4s var(--g-ease) backwards; }
+
+/* 进度条 */
+.lix-bar{ height:10px; border-radius:999px; background:rgba(255,255,255,.09); box-shadow:inset 0 1px 2px rgba(0,0,0,.45); overflow:hidden; }
+.lix-bar > div{ position:relative; overflow:hidden; border-radius:999px; background:linear-gradient(90deg,#4f9bff,#8cc8ff);
+  transition:width .45s var(--g-ease), background .3s ease; }
+.lix-bar > div::after{ content:""; position:absolute; top:0; bottom:0; left:0; width:100%;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.5),transparent); translate:-100% 0; animation:g-shine 1.5s linear infinite; }
+@keyframes g-shine{ to{ translate:100% 0; } }
+.lix-bar.done > div::after,.lix-bar.fail > div::after,.lix-bar > div.done::after,.lix-bar > div.fail::after{ display:none; }
+.lix-bar > div.done{ background:linear-gradient(90deg,#34c759,#6fe38d); }
+.lix-bar > div.fail{ background:linear-gradient(90deg,#ff6259,#ff8f88); }
+
+/* 弹窗:玻璃卡片 + 弹出动画 */
+@keyframes g-pop{ from{ opacity:0; transform:translateY(18px) scale(.92); } to{ opacity:1; transform:none; } }
+.lix-cfm,.dup-dir-modal,#lockOverlay .card{ animation:g-pop .45s var(--g-spring) backwards; border-radius:28px; border:1px solid var(--g-hi);
+  background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.05)),rgba(24,30,44,.82);
+  -webkit-backdrop-filter:blur(26px) saturate(170%); backdrop-filter:blur(26px) saturate(170%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.3), 0 30px 70px rgba(0,0,0,.55); }
+
+/* 提示条 */
+.toast{ border-radius:26px; padding:12px 22px; max-width:min(88vw,440px); text-align:center; line-height:1.35;
+  border:1px solid rgba(255,255,255,.22); box-shadow:0 14px 34px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.28);
+  transform:translateX(-50%) translateY(14px) scale(.94); transition:opacity .3s ease, transform .5s var(--g-spring); }
+.toast[style*="opacity: 1"]{ transform:translateX(-50%) translateY(0) scale(1); }
+
+/* 开关按压拉伸 */
+.ios-switch::after{ transition:transform .35s var(--g-spring), width .25s var(--g-ease); }
+.setting-switch-row:active .ios-switch::after{ width:33px; }
+.setting-switch-row:active > input:checked + .ios-switch::after{ transform:translateX(14px); }
+
+/* 反馈偏好(触感/音效) */
+.fx-prefs{ display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:14px; }
+.fx-chip{ position:relative; display:inline-flex; align-items:center; gap:10px; padding:7px 9px 7px 15px; border-radius:999px;
+  background:rgba(255,255,255,.07); border:1px solid var(--g-line); font-size:13px; font-weight:600; color:#dfe6f2; }
+.fx-chip input{ position:absolute; opacity:0; width:0; height:0; pointer-events:none; }
+.fx-sw{ position:relative; flex:0 0 51px; width:51px; height:31px; border-radius:999px; background:rgba(120,120,128,.36);
+  transition:background .3s var(--g-ease); box-shadow:inset 0 0 0 1px rgba(255,255,255,.08); }
+.fx-sw::after{ content:""; position:absolute; left:2px; top:2px; width:27px; height:27px; border-radius:50%; background:#fff;
+  box-shadow:0 3px 8px rgba(0,0,0,.35); transition:transform .35s var(--g-spring), width .25s var(--g-ease); }
+.fx-chip input:checked + .fx-sw{ background:var(--g-green); }
+.fx-chip input:checked + .fx-sw::after{ transform:translateX(20px); }
+.fx-chip:active .fx-sw::after{ width:33px; }
+.fx-chip:active input:checked + .fx-sw::after{ transform:translateX(14px); }
+
+/* 页签图标(由 gen_icons.py 生成) */
+#tabBtnScan{ --ic:url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%271.8%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M4%208V6a2%202%200%200%201%202-2h2M16%204h2a2%202%200%200%201%202%202v2M20%2016v2a2%202%200%200%201-2%202h-2M8%2020H6a2%202%200%200%201-2-2v-2%27%2F%3E%3Crect%20x%3D%278%27%20y%3D%278%27%20width%3D%273%27%20height%3D%273%27%2F%3E%3Crect%20x%3D%2713%27%20y%3D%278%27%20width%3D%273%27%20height%3D%273%27%2F%3E%3Crect%20x%3D%278%27%20y%3D%2713%27%20width%3D%273%27%20height%3D%273%27%2F%3E%3Cpath%20d%3D%27M14%2014h2v2h-2z%27%2F%3E%3C%2Fsvg%3E"); }
+#tabBtnCk{ --ic:url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%271.8%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%278%27%20cy%3D%2715%27%20r%3D%274%27%2F%3E%3Cpath%20d%3D%27M11%2012l8-8M16%207l3%203M14%209l2%202%27%2F%3E%3C%2Fsvg%3E"); }
+#tabBtnLix{ --ic:url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%271.8%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M7%2018a4%204%200%200%201-.6-7.96A6%206%200%200%201%2018%209.5a4.5%204.5%200%200%201-.5%208.5H17%27%2F%3E%3Cpath%20d%3D%27M12%2011v8M9%2016l3%203%203-3%27%2F%3E%3C%2Fsvg%3E"); }
+#tabBtnDup{ --ic:url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%271.8%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%278%27%20y%3D%278%27%20width%3D%2712%27%20height%3D%2712%27%20rx%3D%272.5%27%2F%3E%3Cpath%20d%3D%27M16%208V6.5A2.5%202.5%200%200%200%2013.5%204h-7A2.5%202.5%200%200%200%204%206.5v7A2.5%202.5%200%200%200%206.5%2016H8%27%2F%3E%3C%2Fsvg%3E"); }
+#tabBtnTmdb{ --ic:url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%271.8%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%203l1.9%205.1L19%2010l-5.1%201.9L12%2017l-1.9-5.1L5%2010l5.1-1.9z%27%2F%3E%3Cpath%20d%3D%27M19%2016l.7%201.8%201.8.7-1.8.7L19%2021l-.7-1.8-1.8-.7%201.8-.7z%27%2F%3E%3C%2Fsvg%3E"); }
+
 </style>
 </head>
 <body>
@@ -8530,6 +8617,147 @@ select:focus{ background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.
   function isField(el){return el&&/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)&&!/^(checkbox|radio|button|submit)$/i.test(el.type||"");}
   document.addEventListener("focusin",function(e){if(isField(e.target)){clearTimeout(t);root.classList.add("kb");}});
   document.addEventListener("focusout",function(){clearTimeout(t);t=setTimeout(function(){root.classList.remove("kb");},120);});
+})();
+</script>
+
+<script id="ios26fx">
+(function(){
+  "use strict";
+  var KEY="ck_fx",pref={h:1,s:1},lastPtr=0;
+  try{var o=JSON.parse(localStorage.getItem(KEY)||"null");if(o){pref.h=o.h?1:0;pref.s=o.s?1:0;}}catch(e){}
+  function save(){try{localStorage.setItem(KEY,JSON.stringify(pref));}catch(e){}}
+  function fx(h,s){
+    var b=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.ck;
+    if(!b)return;
+    var m={};
+    if(pref.h&&h)m.h=h;
+    if(pref.s&&s)m.s=s;
+    if(!m.h&&!m.s)return;
+    try{b.postMessage(m);}catch(e){}
+  }
+  window.ckFx=fx;
+
+  /* 按钮点击 */
+  document.addEventListener("click",function(e){
+    var t=e.target;
+    if(!t||!t.closest)return;
+    if(t.closest("summary,select,input,textarea,label.setting-switch-row,.fx-chip"))return;
+    var b=t.closest("button");
+    if(!b||b.disabled)return;
+    var c=b.classList;
+    if(c.contains("tab-btn"))return fx("select","tab");
+    if(c.contains("lix-danger")||c.contains("backend-stop-btn"))return fx("rigid","tap");
+    if(c.contains("btn-primary")||c.contains("backend-start-btn"))return fx("medium","tap");
+    fx("light","tap");
+  },true);
+
+  /* 触控涟漪 + 记录最近一次触摸时间 */
+  document.addEventListener("pointerdown",function(e){
+    lastPtr=Date.now();
+    var t=e.target;
+    var b=t&&t.closest&&t.closest(".btn-primary,.btn-ghost,.backend-start-btn,.tab-btn");
+    if(!b||b.disabled)return;
+    var r=b.getBoundingClientRect(),i=document.createElement("i");
+    i.className="fx-rip";
+    i.style.left=(e.clientX-r.left)+"px";
+    i.style.top=(e.clientY-r.top)+"px";
+    b.appendChild(i);
+    setTimeout(function(){if(i.parentNode)i.parentNode.removeChild(i);},650);
+  },true);
+
+  /* 折叠面板(toggle 不冒泡,用捕获) */
+  document.addEventListener("toggle",function(e){
+    var d=e.target;
+    if(d&&d.tagName==="DETAILS"&&Date.now()-lastPtr<1500)fx("light",d.open?"open":"close");
+  },true);
+
+  /* 开关与下拉框 */
+  document.addEventListener("change",function(e){
+    var t=e.target;
+    if(!t||t.id==="fxH"||t.id==="fxS")return;
+    if(t.tagName==="SELECT")return fx("select","tap");
+    if(t.tagName==="INPUT"&&t.type==="checkbox"&&Date.now()-lastPtr<1500)fx("select",t.checked?"on":"off");
+  },true);
+
+  /* 弹窗显示/隐藏 */
+  function vis(el){return getComputedStyle(el).display!=="none";}
+  ["lixClearMask","dupDirMask","shDirMask","tmdbDirMask","tmdbFixMask","dupFailMask","lockOverlay"].forEach(function(id){
+    var el=document.getElementById(id);
+    if(!el)return;
+    var st=vis(el);
+    new MutationObserver(function(){
+      var v=vis(el);
+      if(v===st)return;
+      st=v;
+      if(id==="lockOverlay"){if(!v)fx("success","success");return;}
+      fx("light",v?"open":"close");
+    }).observe(el,{attributes:true,attributeFilter:["style","class"]});
+  });
+
+  /* 提示条:按颜色/文字区分成功、警告、错误 */
+  var tt=document.getElementById("toast");
+  if(tt){
+    var shown=false,lastToast=0;
+    new MutationObserver(function(){
+      var on=parseFloat(tt.style.opacity)>=0.5||/(^|\s)show(\s|$)/.test(tt.className);
+      if(!on){shown=false;return;}
+      if(shown)return;
+      shown=true;
+      var now=Date.now();
+      if(now-lastToast<250)return;
+      lastToast=now;
+      var cs=getComputedStyle(tt).backgroundColor.match(/\d+/g)||[0,0,0];
+      var r=+cs[0],g=+cs[1],b=+cs[2],kind="success";
+      if(/失败|错误|异常|出错|无法|超时/.test(tt.textContent||"")||(r>170&&g<110))kind="error";
+      else if(r>170&&g>=110&&b<100)kind="warn";
+      fx(kind==="success"?"success":kind==="warn"?"warning":"error",kind);
+    }).observe(tt,{attributes:true,attributeFilter:["style","class"]});
+  }
+
+  /* 页签滑动指示器 */
+  var tabs=document.querySelector(".tabs");
+  if(tabs){
+    var ind=document.createElement("span"),swT=0;
+    ind.className="tab-ind";
+    tabs.insertBefore(ind,tabs.firstChild);
+    var place=function(anim){
+      var a=tabs.querySelector(".tab-btn.active");
+      if(!a||!a.offsetWidth)return;
+      ind.style.transition=anim?"":"none";
+      ind.style.width=a.offsetWidth+"px";
+      ind.style.translate=a.offsetLeft+"px 0px";
+      if(!tabs.classList.contains("has-ind"))tabs.classList.add("has-ind");
+      if(anim){
+        ind.classList.add("sw");
+        clearTimeout(swT);
+        swT=setTimeout(function(){ind.classList.remove("sw");},330);
+      }
+    };
+    new MutationObserver(function(ms){
+      for(var i=0;i<ms.length;i++){
+        var tg=ms[i].target;
+        if(tg&&tg.classList&&tg.classList.contains("tab-btn")){place(true);return;}
+      }
+    }).observe(tabs,{subtree:true,attributes:true,attributeFilter:["class"]});
+    if(window.ResizeObserver)new ResizeObserver(function(){place(false);}).observe(tabs);
+    window.addEventListener("resize",function(){place(false);});
+    window.addEventListener("load",function(){place(false);});
+    place(false);
+  }
+
+  /* 偏好开关(注入首页卡片底部) */
+  var hero=document.querySelector(".hero");
+  if(hero){
+    var box=document.createElement("div");
+    box.className="fx-prefs";
+    box.innerHTML='<label class="fx-chip"><span>触感反馈</span><input type="checkbox" id="fxH"><span class="fx-sw"></span></label><label class="fx-chip"><span>操作音效</span><input type="checkbox" id="fxS"><span class="fx-sw"></span></label>';
+    hero.appendChild(box);
+    var ch=document.getElementById("fxH"),cs2=document.getElementById("fxS");
+    ch.checked=!!pref.h;
+    cs2.checked=!!pref.s;
+    ch.addEventListener("change",function(){pref.h=ch.checked?1:0;save();if(pref.h)fx("medium",null);});
+    cs2.addEventListener("change",function(){pref.s=cs2.checked?1:0;save();if(pref.s)fx(null,"success");});
+  }
 })();
 </script>
 
