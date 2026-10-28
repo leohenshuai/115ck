@@ -1194,6 +1194,20 @@ html[data-tab="scan"] .tm-hero-t{ display:none; }
   -webkit-backdrop-filter:blur(34px) saturate(180%); backdrop-filter:blur(34px) saturate(180%); }
 .tm-chip{ color:rgba(235,241,252,.78); }
 
+/* 收起态:隐藏介绍段落与后端区块,只留标题行 */
+html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) > :not(h1):not(.tm-hero-t){ display:none; }
+
+/* 补充:#backendActions 被 id 样式设为 block,需更高优先级隐藏 */
+html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) > #backendActions{ display:none !important; }
+
+/* 收起态:展开按钮缩小并垂直居中(卡片高度已降到约 49px) */
+html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open){ max-height:56px; padding-top:13px; }
+html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; width:34px; height:34px; min-height:34px; }
+/* 收起态最终值:固定高度 56px,标题行与按钮同一水平中线 */
+html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open){ height:56px; max-height:56px; padding-top:0; padding-bottom:0; display:flex; align-items:center; }
+html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) h1{ margin:0; line-height:1; padding-right:48px; }
+html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; width:34px; height:34px; min-height:34px; }
+
 </style>
 </head>
 <body>
