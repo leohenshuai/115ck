@@ -77,6 +77,14 @@ static void *PyThread(void *unused) {
         st = PyConfig_SetString(&cfg, &cfg.home, w);
         PyMem_RawFree(w);
         if (PyStatus_Exception(st)) { CKLog([NSString stringWithFormat:@"set home failed: %s", st.err_msg ? st.err_msg : "?"]); return NULL; }
+        {
+            NSString *exe0 = NSBundle.mainBundle.executablePath;
+            wchar_t *we = Py_DecodeLocale(exe0.UTF8String, NULL);
+            st = PyConfig_SetString(&cfg, &cfg.executable, we);
+            PyMem_RawFree(we);
+            if (PyStatus_Exception(st)) { CKLog([NSString stringWithFormat:@"set executable failed: %s", st.err_msg ? st.err_msg : "?"]); return NULL; }
+            CKLog([NSString stringWithFormat:@"executable=%@", exe0]);
+        }
         st = PyConfig_Read(&cfg);
         if (PyStatus_Exception(st)) { CKLog([NSString stringWithFormat:@"PyConfig_Read failed: %s", st.err_msg ? st.err_msg : "?"]); return NULL; }
         char portC[16];
@@ -95,6 +103,7 @@ static void *PyThread(void *unused) {
             "sys.stderr = lg\n"
             "lg.write('py: version %s platform %s\\n' % (sys.version.split()[0], sys.platform))\n"
             "lg.write('py: sys.path %r\\n' % (sys.path,))\n"
+            "lg.write('py: sys.executable %r cwd %r\\n' % (sys.executable, os.getcwd()))\n"
             "sc = os.environ['CK115_SCRIPT']\n"
             "sys.argv = [sc, '8090']\n"
             "sys.path.insert(0, os.path.dirname(sc))\n"
