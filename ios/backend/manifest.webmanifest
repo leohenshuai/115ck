@@ -1,0 +1,15 @@
+{
+  "name": "115 本地工具箱",
+  "short_name": "115工具箱",
+  "description": "115 CK、离线转存、文件去重与 TMDB 视频重命名",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

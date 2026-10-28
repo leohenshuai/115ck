@@ -1,0 +1,70 @@
+name: build-ios
+permissions:
+  contents: read
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Python support package
+        run: |
+          set -e
+          curl -fL -o py.tgz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b18/Python-3.13-iOS-support.b18.tar.gz
+          mkdir py
+          tar xzf py.tgz -C py
+          ls py/Python.xcframework
+      - name: Assemble and build unsigned IPA
+        run: |
+          set -e
+          APP="$PWD/build/Payload/115CK.app"
+          PX="$PWD/py/Python.xcframework"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p "$APP/Frameworks" "$APP/python/lib"
+          xcrun -sdk iphoneos clang -target arm64-apple-ios14.0 -isysroot "$SDK" -fobjc-arc -O2 \
+            -F "$PX/ios-arm64" -framework Python -framework UIKit -framework WebKit -framework AVFoundation -framework Foundation \
+            -Wl,-rpath,@executable_path/Frameworks -o "$APP/115CK" ios/Sources/main.m
+          cp -R "$PX/ios-arm64/Python.framework" "$APP/Frameworks/"
+          rm -rf "$APP/Frameworks/Python.framework/Headers"
+          # --- stdlib
+          rsync -a "$PX/lib/" "$APP/python/lib/" --exclude 'libpython*.dylib'
+          rsync -a "$PX/ios-arm64/lib-arm64/" "$APP/python/lib/" --exclude 'libpython*.dylib'
+          PYL=$(ls -d "$APP"/python/lib/python3.*)
+          PYV=$(basename "$PYL")
+          rm -rf "$PYL/test" "$PYL/idlelib" "$PYL/tkinter" "$PYL/turtledemo" "$PYL/lib2to3" "$PYL/ensurepip"
+          rm -rf "$PYL"/config-*
+          find "$PYL" -name '__pycache__' -type d -prune -exec rm -rf {} +
+          find "$PYL" -name '*.pyc' -delete
+          rm -f "$PYL"/lib-dynload/_test*.so "$PYL"/lib-dynload/_ctypes_test*.so "$PYL"/lib-dynload/xxlimited*.so
+          # --- dylib to framework
+          find "$PYL/lib-dynload" -name '*.so' | while read so; do
+            base=$(basename "$so")
+            mod=${base%%.*}
+            fw="$APP/Frameworks/$mod.framework"
+            mkdir -p "$fw"
+            cp "$PX/build/iOS-dylib-Info-template.plist" "$fw/Info.plist"
+            plutil -replace CFBundleExecutable -string "$mod" "$fw/Info.plist"
+            plutil -replace CFBundleIdentifier -string "$(echo "com.leohenshuai.ck115.$mod" | tr '_' '-')" "$fw/Info.plist"
+            mv "$so" "$fw/$mod"
+            echo "Frameworks/$mod.framework/$mod" > "${so%.so}.fwork"
+            echo "python/lib/$PYV/lib-dynload/${base%.so}.fwork" > "$fw/$mod.origin"
+          done
+          # --- end dylib
+          echo "frameworks: $(ls -d "$APP"/Frameworks/*.framework | wc -l)  fwork: $(find "$PYL/lib-dynload" -name '*.fwork' | wc -l)  leftover .so: $(find "$APP/python" -name '*.so' | wc -l)"
+          cp -R ios/backend "$APP/backend"
+          cp ios/Info.plist "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.${{ github.run_number }}" "$APP/Info.plist"
+          for spec in "20x20@2x:40" "20x20@3x:60" "29x29@2x:58" "29x29@3x:87" "40x40@2x:80" "40x40@3x:120" "60x60@2x:120" "60x60@3x:180" "76x76:76" "76x76@2x:152" "83.5x83.5@2x:167" "20x20:20" "29x29:29" "40x40:40"; do
+            name="${spec%%:*}"; px="${spec##*:}"
+            sips -z "$px" "$px" ios/backend/icon-512.png --out "$APP/AppIcon${name}.png"
+          done
+          du -sh "$APP"
+          cd build
+          zip -qr 115CK.ipa Payload
+          ls -l 115CK.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 115CK-ipa
+          path: build/115CK.ipa
