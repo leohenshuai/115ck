@@ -54,6 +54,14 @@ static void *PyThread(void *unused) {
         NSString *script = [gWork stringByAppendingPathComponent:@"proxy115.py"];
         const char *scriptC = script.UTF8String;
         chdir(gWork.UTF8String);
+        {
+            NSFileManager *fm0 = NSFileManager.defaultManager;
+            NSString *os0 = [home stringByAppendingPathComponent:@"lib/python3.13/os.py"];
+            NSString *enc0 = [home stringByAppendingPathComponent:@"lib/python3.13/encodings/__init__.py"];
+            CKLog([NSString stringWithFormat:@"check: script=%d os.py=%d encodings=%d home=%@", [fm0 fileExistsAtPath:script], [fm0 fileExistsAtPath:os0], [fm0 fileExistsAtPath:enc0], home]);
+        }
+        setenv("CK115_LOG", [gWork stringByAppendingPathComponent:@"embedded_boot.log"].UTF8String, 1);
+        setenv("CK115_SCRIPT", scriptC, 1);
         CKLog(@"Python: pre-initialize");
         PyPreConfig pre;
         PyPreConfig_InitIsolatedConfig(&pre);
@@ -69,10 +77,6 @@ static void *PyThread(void *unused) {
         st = PyConfig_SetString(&cfg, &cfg.home, w);
         PyMem_RawFree(w);
         if (PyStatus_Exception(st)) { CKLog([NSString stringWithFormat:@"set home failed: %s", st.err_msg ? st.err_msg : "?"]); return NULL; }
-        w = Py_DecodeLocale(scriptC, NULL);
-        st = PyConfig_SetString(&cfg, &cfg.run_filename, w);
-        PyMem_RawFree(w);
-        if (PyStatus_Exception(st)) { CKLog([NSString stringWithFormat:@"set run_filename failed: %s", st.err_msg ? st.err_msg : "?"]); return NULL; }
         st = PyConfig_Read(&cfg);
         if (PyStatus_Exception(st)) { CKLog([NSString stringWithFormat:@"PyConfig_Read failed: %s", st.err_msg ? st.err_msg : "?"]); return NULL; }
         char portC[16];
@@ -84,7 +88,26 @@ static void *PyThread(void *unused) {
         st = Py_InitializeFromConfig(&cfg);
         if (PyStatus_Exception(st)) { CKLog([NSString stringWithFormat:@"Initialize failed: %s", st.err_msg ? st.err_msg : "?"]); return NULL; }
         CKLog(@"Python: running proxy115.py");
-        int rc = Py_RunMain();
+        int rc = PyRun_SimpleString(
+            "import os, sys, traceback\n"
+            "lg = open(os.environ['CK115_LOG'], 'a', buffering=1, encoding='utf-8')\n"
+            "sys.stdout = lg\n"
+            "sys.stderr = lg\n"
+            "lg.write('py: version %s platform %s\\n' % (sys.version.split()[0], sys.platform))\n"
+            "lg.write('py: sys.path %r\\n' % (sys.path,))\n"
+            "sc = os.environ['CK115_SCRIPT']\n"
+            "sys.argv = [sc, '8090']\n"
+            "sys.path.insert(0, os.path.dirname(sc))\n"
+            "try:\n"
+            "    import runpy\n"
+            "    runpy.run_path(sc, run_name='__main__')\n"
+            "    lg.write('py: proxy115 returned normally\\n')\n"
+            "except SystemExit as e:\n"
+            "    lg.write('py: SystemExit code=%r\\n' % (e.code,))\n"
+            "except BaseException:\n"
+            "    lg.write('py: EXCEPTION\\n')\n"
+            "    traceback.print_exc(file=lg)\n"
+            "lg.flush()\n");
         CKLog([NSString stringWithFormat:@"Python exited with code %d", rc]);
     }
     return NULL;
