@@ -2,6 +2,7 @@
 #import <WebKit/WebKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <UserNotifications/UserNotifications.h>
 #import <Security/Security.h>
 #if __has_include(<Python/Python.h>)
 #import <Python/Python.h>
@@ -243,6 +244,44 @@ static NSData *CKWav(const CKSeg *s, int n) {
 }
 @end
 
+@interface CKNotify : NSObject <WKScriptMessageHandler, UNUserNotificationCenterDelegate>
+@property (nonatomic) BOOL asked;
+@end
+
+@implementation CKNotify
+- (void)ensureAuth:(void (^)(BOOL))done {
+    UNUserNotificationCenter *c = UNUserNotificationCenter.currentNotificationCenter;
+    c.delegate = self;
+    [c getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) {
+        if (s.authorizationStatus == UNAuthorizationStatusAuthorized || s.authorizationStatus == UNAuthorizationStatusProvisional) { done(YES); return; }
+        if (s.authorizationStatus == UNAuthorizationStatusDenied) { done(NO); return; }
+        [c requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge) completionHandler:^(BOOL g, NSError *e) { done(g); }];
+    }];
+}
+- (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m {
+    if (![m.body isKindOfClass:NSDictionary.class]) return;
+    NSString *title = m.body[@"title"], *body = m.body[@"body"], *nid = m.body[@"id"], *stage = m.body[@"stage"];
+    if (![title isKindOfClass:NSString.class]) title = @"115CK";
+    if (![body isKindOfClass:NSString.class]) body = @"";
+    if (![nid isKindOfClass:NSString.class]) nid = [NSUUID UUID].UUIDString;
+    [self ensureAuth:^(BOOL ok) {
+        if (!ok) return;
+        UNMutableNotificationContent *ct = [UNMutableNotificationContent new];
+        ct.title = title;
+        ct.body = body;
+        ct.sound = UNNotificationSound.defaultSound;
+        if ([stage isEqualToString:@"error"] || [stage isEqualToString:@"attention"]) {
+            if (@available(iOS 15.0, *)) ct.interruptionLevel = UNNotificationInterruptionLevelTimeSensitive;
+        }
+        UNNotificationRequest *rq = [UNNotificationRequest requestWithIdentifier:nid content:ct trigger:nil];
+        [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:rq withCompletionHandler:nil];
+    }];
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)n withCompletionHandler:(void (^)(UNNotificationPresentationOptions))h {
+    h(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+}
+@end
+
 @interface CKAuth : NSObject <WKScriptMessageHandlerWithReply>
 @end
 
@@ -325,6 +364,8 @@ static NSData *CKWav(const CKSeg *s, int n) {
     c.allowsInlineMediaPlayback = YES;
     [c.userContentController addScriptMessageHandler:[CKBridge new] name:@"ck"];
     [c.userContentController addScriptMessageHandlerWithReply:[CKAuth new] contentWorld:WKContentWorld.pageWorld name:@"auth"];
+    static CKNotify *gNotify; gNotify = [CKNotify new];
+    [c.userContentController addScriptMessageHandler:gNotify name:@"sysnotify"];
     self.web = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:c];
     self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.web.navigationDelegate = self;
@@ -462,6 +503,8 @@ static NSData *CKWav(const CKSeg *s, int n) {
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     gWork = [docs stringByAppendingPathComponent:@"115ck"];
+    static CKNotify *gNote0; gNote0 = [CKNotify new];
+    UNUserNotificationCenter.currentNotificationCenter.delegate = gNote0;
     [NSFileManager.defaultManager createDirectoryAtPath:gWork withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *logp = [gWork stringByAppendingPathComponent:@"embedded_boot.log"];
     freopen(logp.UTF8String, "a", stdout);

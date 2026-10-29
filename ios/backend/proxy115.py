@@ -128,6 +128,8 @@ NOTIFY_LOCK = threading.RLock()
 NOTIFY_WAKE = threading.Event()
 NOTIFY_STOP = threading.Event()
 NOTIFY_RETRY_DELAYS = (60, 300, 900, 1800)
+SYSTEM_NOTIFY_FILE = os.path.join(BASE_DIR, "system_notify_queue.jsonl")
+SYSTEM_NOTIFY_LOCK = threading.Lock()
 DIR_WATCH_STOP = threading.Event()  # 目录体积监听线程的停止信号
 DIAGNOSTIC_LOCK = threading.RLock()
 DIAGNOSTIC_EVENTS = deque(maxlen=500)
@@ -3470,6 +3472,19 @@ def send_task_notification(config, title, content, stage="", url="", notice_id="
     if config.get("enabled") is False:
         return {"state": 1, "skipped": True}
     provider = str(config.get("provider") or "").strip().lower()
+    if provider == "system":
+        _sys_title = str(title or "115 智能托管")[:100]
+        _sys_body = str(content or "")[:600]
+        _sys_stage = stage if stage in ("start", "progress", "success", "error", "attention", "test") else "success"
+        _sys_rec = {"id": notice_id or ("S%d" % int(time.time() * 1000)), "t": time.time(),
+                    "title": _sys_title, "body": _sys_body, "stage": _sys_stage}
+        with SYSTEM_NOTIFY_LOCK:
+            try:
+                with open(SYSTEM_NOTIFY_FILE, "a", encoding="utf-8") as _f:
+                    _f.write(json.dumps(_sys_rec, ensure_ascii=False) + "\n")
+            except OSError as _exc:
+                raise ValueError("系统通知队列写入失败：" + str(_exc)[:100])
+        return {"state": 1, "provider": "system", "response": {"queued": True}}
     title = str(title or "115 智能托管")[:100]
     content = str(content or "")[:38000]
     prefix = {"start": "🚀", "progress": "⏳", "success": "✅", "error": "❌",
@@ -3543,7 +3558,7 @@ def send_task_notification(config, title, content, stage="", url="", notice_id="
         if int(result.get("errcode") or 0) != 0:
             raise ValueError(str(result.get("errmsg") or "企业微信推送失败")[:120])
         return {"state": 1, "provider": provider, "response": result}
-    raise ValueError("请选择 SPT、WxPusher 标准推送或企业微信机器人")
+    raise ValueError("请选择系统通知、SPT、WxPusher 标准推送或企业微信机器人")
 
 
 def _notify_quietly(config, title, content, stage=""):
@@ -6440,6 +6455,7 @@ class Handler(BaseHTTPRequestHandler):
                         "/api115/lixian/clear", "/api115/share/list", "/api115/share/save",
                         "/api115/dup/list", "/api115/dup/delete",
                         "/api115/notify/send", "/api115/notify/config", "/api115/notify/records",
+                        "/api115/notify/system_pull",
                         "/api115/notify/retry", "/api115/notify/report", "/api115/notify/task-run",
                         "/api115/diagnostic/export", "/api115/failures/list",
                         "/api115/failures/retry", "/api115/failures/clear",
@@ -6746,6 +6762,24 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
                 except (ValueError, HTTPError, URLError) as exc:
                     return self._send_error(("通知发送失败：" + str(exc))[:180])
+            elif path == "/api115/notify/system_pull":
+                items = []
+                with SYSTEM_NOTIFY_LOCK:
+                    try:
+                        with open(SYSTEM_NOTIFY_FILE, "r", encoding="utf-8") as _f:
+                            for _line in _f:
+                                _line = _line.strip()
+                                if _line:
+                                    try:
+                                        items.append(json.loads(_line))
+                                    except ValueError:
+                                        pass
+                        open(SYSTEM_NOTIFY_FILE, "w").close()
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        pass
+                self._send(json.dumps({"state": 1, "items": items[-20:]}, ensure_ascii=False).encode("utf-8"))
             elif path == "/api115/notify/config":
                 action = str(params.get("action") or "load")
                 if action == "save":

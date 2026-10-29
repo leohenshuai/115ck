@@ -1604,6 +1604,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
         <option value="spt">WxPusher SPT（个人推荐）</option>
         <option value="wxpusher">WxPusher AppToken + UID</option>
         <option value="wecom">企业微信群机器人</option>
+<option value="system">系统通知(本机,App 在运行时有效)</option>
       </select>
       <div id="tmdbSptFields">
         <div class="form-label">WxPusher SPT 令牌</div>
@@ -6011,6 +6012,10 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
   }
 
   function updateNotifyProviderUi() {
+   if (notifyProviderEl.value === "system") {
+     sptFieldsEl.style.display = "none"; wxPusherFieldsEl.style.display = "none"; wecomFieldsEl.style.display = "none";
+     return;
+   }
     var provider = notifyProviderEl.value;
     sptFieldsEl.style.display = provider === "spt" ? "" : "none";
     wxPusherFieldsEl.style.display = provider === "wxpusher" ? "" : "none";
@@ -8702,11 +8707,11 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
       title: "115 智能托管测试", content: "通知配置成功，后续会在任务完成后发送包含改名、移动、字幕、空文件夹清理和失败原因的详细汇总。" })
       .then(function (res) {
         if (!res || !res.state) throw new Error((res && res.message) || "发送失败");
-        notifyStatusEl.textContent = "测试成功，可以正常接收任务通知。";
-        window.addLog("微信测试通知发送成功", "success");
+        notifyStatusEl.textContent = (notifyProviderEl.value === "system" ? "测试成功，请查看系统通知(首次使用会请求通知权限)。" : "测试成功，可以正常接收任务通知。");
+        window.addLog("测试通知发送成功", "success");
       }).catch(function (e) {
         notifyStatusEl.textContent = "测试失败：" + e.message;
-        window.addLog("微信测试通知失败：" + e.message, "error");
+        window.addLog("测试通知失败：" + e.message, "error");
       }).finally(function () { notifyTestBtn.disabled = false; });
   });
   function sendDailyReport() {
@@ -9201,6 +9206,25 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
       was=now;
     }).observe(resCard,{attributes:true,attributeFilter:["style"]});
   }
+})();
+</script>
+
+<script id="ios26sn">
+(function(){
+  "use strict";
+  var b=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.sysnotify;
+  if(!b)return;
+  var busy=false;
+  function pull(){
+    if(busy||typeof window.fetchJson115!=="function")return;
+    busy=true;
+    window.fetchJson115("/api115/notify/system_pull",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}).then(function(r){
+      var items=(r&&r.items)||[];
+      items.forEach(function(it){try{b.postMessage({id:it.id,title:it.title,body:it.body,stage:it.stage});}catch(e){}});
+    }).catch(function(){}).then(function(){busy=false;});
+  }
+  setInterval(pull,2500);
+  setTimeout(pull,1200);
 })();
 </script>
 
