@@ -1260,7 +1260,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
   background:linear-gradient(180deg,rgba(255,255,255,.2),rgba(255,255,255,.06)), rgba(40,70,140,.55);
   border:1px solid rgba(255,255,255,.22);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.4), 0 18px 44px rgba(47,111,232,.42), 0 0 0 0 rgba(99,164,255,.45);
-  animation:fb-pulse 2.6s ease-out infinite; }
+  }
 @keyframes fb-pulse{
   0%{ box-shadow:inset 0 1px 0 rgba(255,255,255,.4), 0 18px 44px rgba(47,111,232,.42), 0 0 0 0 rgba(99,164,255,.45); }
   70%,100%{ box-shadow:inset 0 1px 0 rgba(255,255,255,.4), 0 18px 44px rgba(47,111,232,.42), 0 0 0 26px rgba(99,164,255,0); } }
@@ -1280,6 +1280,16 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
 /* 微调:说明文字不拆词、整体重心略下移 */
 #faceBox p{ max-width:268px; text-wrap:balance; word-break:keep-all; line-break:strict; }
 #lockOverlay.faceui{ padding-bottom:max(24px,env(safe-area-inset-bottom)); padding-top:calc(env(safe-area-inset-top) + 6vh); }
+
+/* 修复光圈缺口 + 密码回退提示 */
+#faceBox .fb-wrap{ position:relative; width:116px; height:116px; margin:0 auto 6px; overflow:visible; }
+#faceBox .fb-wrap .fb-ico{ margin:0; width:116px; height:116px; }
+#faceBox .fb-tip{ width:100%; max-width:300px; margin:0 auto; padding:10px 14px; font-size:12.5px; line-height:1.65; text-align:center; color:rgba(200,215,240,.62); white-space:normal; word-break:normal; overflow-wrap:anywhere; text-wrap:balance; border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); }
+
+#faceBox .fb-wrap::before{ content:""; position:absolute; top:0; left:0; right:0; bottom:0; border-radius:36px; pointer-events:none;
+  box-shadow:0 0 0 0 rgba(99,164,255,.5); animation:fb-ring 2.6s ease-out infinite; }
+@keyframes fb-ring{ 0%{ box-shadow:0 0 0 0 rgba(99,164,255,.5); } 70%,100%{ box-shadow:0 0 0 26px rgba(99,164,255,0); } }
+#lockOverlay.faceui .card{ overflow:visible !important; }
 
 </style>
 </head>
@@ -2340,10 +2350,13 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     overlay.classList.add("faceui");
     while (faceBox.firstChild) faceBox.removeChild(faceBox.firstChild);
     var err = fEl("div", "fb-err", msg || "");
-    faceBox.appendChild(fEl("div", "fb-ico"));
+    var icoWrap = fEl("div", "fb-wrap");
+    icoWrap.appendChild(fEl("div", "fb-ico"));
+    faceBox.appendChild(icoWrap);
     if (mode === "auth") {
       faceBox.appendChild(fEl("h2", "", "解锁 115CK"));
-      faceBox.appendChild(fEl("p", "", "使用面容 ID 或设备密码解锁。CK 与设置已加密存储。"));
+      faceBox.appendChild(fEl("p", "", "使用面容 ID 解锁。CK 与设置已加密存储。"));
+      faceBox.appendChild(fEl("p", "fb-tip", "面容识别失败时,系统会自动改为输入锁屏密码。也可在验证弹窗左下角随时点「输入密码」。"));
       faceBox.appendChild(err);
       var go = fBtn("btn-primary", faceBusy ? "验证中…" : "使用面容 ID 解锁", faceAuth);
       go.id = "faceGo";
@@ -2378,6 +2391,14 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     faceRender("auth", "");
     if (auto) setTimeout(faceAuth, 250);
   }
+  function faceMsg(r) {
+    var c = r && r.code;
+    if (c === -2 || c === -4 || c === -9) return "已取消,可再试一次";
+    if (c === -1) return "验证未通过,请再试一次";
+    if (c === -5 || c === -6 || c === -7) return "设备未启用面容或锁屏密码,请在系统设置中开启";
+    if (c === -8) return "面容多次失败已被系统锁定,请改用锁屏密码";
+    return (r && r.err) ? String(r.err) : "验证未通过,请再试一次";
+  }
   function faceAuth() {
     if (faceBusy) return;
     var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.auth;
@@ -2386,13 +2407,13 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     faceRender("auth", "");
     h.postMessage({ op: "key" }).then(function (r) {
       faceBusy = false;
-      if (!r || !r.key) { faceRender("auth", (r && r.err) ? String(r.err) : "验证未通过"); return null; }
+      if (!r || !r.key) { faceRender("auth", faceMsg(r)); return null; }
       if (r.noauth && window.addLog) window.addLog("设备未设置锁屏密码,已跳过身份验证", "warn");
       faceStore = r.store || "";
       return crypto.subtle.importKey("raw", b64decode(r.key), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]).then(faceGotKey);
     }).catch(function (e) {
       faceBusy = false;
-      faceRender("auth", "验证失败:" + (e && e.message ? e.message : e));
+      faceRender("auth", "验证失败:" + (e && e.message ? e.message : e) + ",请再试一次");
     });
   }
   function faceGotKey(k) {
