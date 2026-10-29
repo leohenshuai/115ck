@@ -1284,7 +1284,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
 /* 修复光圈缺口 + 密码回退提示 */
 #faceBox .fb-wrap{ position:relative; width:116px; height:116px; margin:0 auto 6px; overflow:visible; }
 #faceBox .fb-wrap .fb-ico{ margin:0; width:116px; height:116px; }
-#faceBox .fb-tip{ width:100%; max-width:300px; margin:0 auto; padding:9px 12px; font-size:12px; line-height:1.6; text-align:center; color:rgba(200,215,240,.62); white-space:normal; word-break:keep-all; line-break:strict; text-wrap:balance; border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); }
+#faceBox .fb-tip{ width:100%; max-width:300px; margin:0 auto; padding:9px 12px; font-size:12px; line-height:1.6; text-align:center; color:rgba(200,215,240,.62); white-space:normal; word-break:normal; overflow-wrap:break-word; line-break:strict; text-wrap:balance; border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); }
 
 #faceBox .fb-wrap::before{ content:""; position:absolute; top:0; left:0; right:0; bottom:0; border-radius:36px; pointer-events:none;
   box-shadow:0 0 0 0 rgba(99,164,255,.5); animation:fb-ring 2.6s ease-out infinite; }
@@ -1292,6 +1292,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
 #lockOverlay.faceui .card{ overflow:visible !important; }
 
 #faceBox .fb-tip{ max-width:312px; }
+#faceBox .fb-tip{ box-sizing:border-box; width:100%; max-width:312px; overflow:visible; }
 
 </style>
 </head>
