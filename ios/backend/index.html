@@ -1284,12 +1284,14 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
 /* 修复光圈缺口 + 密码回退提示 */
 #faceBox .fb-wrap{ position:relative; width:116px; height:116px; margin:0 auto 6px; overflow:visible; }
 #faceBox .fb-wrap .fb-ico{ margin:0; width:116px; height:116px; }
-#faceBox .fb-tip{ width:100%; max-width:300px; margin:0 auto; padding:10px 14px; font-size:12.5px; line-height:1.65; text-align:center; color:rgba(200,215,240,.62); white-space:normal; word-break:normal; overflow-wrap:anywhere; text-wrap:balance; border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); }
+#faceBox .fb-tip{ width:100%; max-width:300px; margin:0 auto; padding:9px 12px; font-size:12px; line-height:1.6; text-align:center; color:rgba(200,215,240,.62); white-space:normal; word-break:keep-all; line-break:strict; text-wrap:balance; border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); }
 
 #faceBox .fb-wrap::before{ content:""; position:absolute; top:0; left:0; right:0; bottom:0; border-radius:36px; pointer-events:none;
   box-shadow:0 0 0 0 rgba(99,164,255,.5); animation:fb-ring 2.6s ease-out infinite; }
 @keyframes fb-ring{ 0%{ box-shadow:0 0 0 0 rgba(99,164,255,.5); } 70%,100%{ box-shadow:0 0 0 26px rgba(99,164,255,0); } }
 #lockOverlay.faceui .card{ overflow:visible !important; }
+
+#faceBox .fb-tip{ max-width:312px; }
 
 </style>
 </head>
@@ -2356,7 +2358,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     if (mode === "auth") {
       faceBox.appendChild(fEl("h2", "", "解锁 115CK"));
       faceBox.appendChild(fEl("p", "", "使用面容 ID 解锁。CK 与设置已加密存储。"));
-      faceBox.appendChild(fEl("p", "fb-tip", "面容识别失败时,系统会自动改为输入锁屏密码。也可在验证弹窗左下角随时点「输入密码」。"));
+      faceBox.appendChild(fEl("p", "fb-tip", "面容失败时会自动改用锁屏密码,也可在验证弹窗里直接点「输入密码」。"));
       faceBox.appendChild(err);
       var go = fBtn("btn-primary", faceBusy ? "验证中…" : "使用面容 ID 解锁", faceAuth);
       go.id = "faceGo";
