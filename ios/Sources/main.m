@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#import <Security/Security.h>
 #if __has_include(<Python/Python.h>)
 #import <Python/Python.h>
 #else
@@ -241,6 +243,71 @@ static NSData *CKWav(const CKSeg *s, int n) {
 }
 @end
 
+@interface CKAuth : NSObject <WKScriptMessageHandlerWithReply>
+@end
+
+@implementation CKAuth
++ (NSData *)vaultKeyStore:(NSString **)store {
+    NSString *svc = @"com.leohenshuai.ck115.vault";
+    NSString *acc = @"aes-key-v1";
+    NSDictionary *q = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                         (__bridge id)kSecAttrService: svc,
+                         (__bridge id)kSecAttrAccount: acc,
+                         (__bridge id)kSecReturnData: @YES,
+                         (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne };
+    CFTypeRef out = NULL;
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+    if (st == errSecSuccess && out) {
+        if (store) *store = @"keychain";
+        return (__bridge_transfer NSData *)out;
+    }
+    uint8_t buf[32];
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof buf, buf) != errSecSuccess) return nil;
+    NSData *key = [NSData dataWithBytes:buf length:sizeof buf];
+    NSDictionary *add = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                           (__bridge id)kSecAttrService: svc,
+                           (__bridge id)kSecAttrAccount: acc,
+                           (__bridge id)kSecValueData: key,
+                           (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly };
+    OSStatus as = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    if (as == errSecSuccess) { if (store) *store = @"keychain"; return key; }
+    NSString *fp = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"115ck"] stringByAppendingPathComponent:@".vault.key"];
+    NSData *old = [NSData dataWithContentsOfFile:fp];
+    if (old.length == 32) { if (store) *store = @"file"; return old; }
+    [key writeToFile:fp options:NSDataWritingAtomic error:nil];
+    if (store) *store = @"file";
+    return key;
+}
+
+- (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m replyHandler:(void (^)(id, NSString *))reply {
+    NSString *op = [m.body isKindOfClass:NSDictionary.class] ? m.body[@"op"] : nil;
+    if (![op isEqualToString:@"key"]) { reply(@{ @"err": @"bad op" }, nil); return; }
+    LAContext *ctx = [LAContext new];
+    NSError *err = nil;
+    void (^deliver)(BOOL) = ^(BOOL noauth) {
+        NSString *store = nil;
+        NSData *k = [CKAuth vaultKeyStore:&store];
+        if (!k) { reply(@{ @"err": @"无法读取密钥" }, nil); return; }
+        reply(@{ @"key": [k base64EncodedStringWithOptions:0], @"store": store ?: @"", @"noauth": @(noauth) }, nil);
+    };
+    if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&err]) {
+        if (err && err.code == LAErrorPasscodeNotSet) {
+            dispatch_async(dispatch_get_main_queue(), ^{ deliver(YES); });
+        } else {
+            NSString *msg = err.localizedDescription ?: @"无法进行身份验证";
+            reply(@{ @"err": msg, @"code": @(err ? err.code : 0) }, nil);
+        }
+        return;
+    }
+    [ctx evaluatePolicy:LAPolicyDeviceOwnerAuthentication localizedReason:@"解锁 115CK" reply:^(BOOL ok, NSError *e) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ok) deliver(NO);
+            else reply(@{ @"err": e.localizedDescription ?: @"验证未通过", @"code": @(e.code) }, nil);
+        });
+    }];
+}
+@end
+
 @interface VC : UIViewController <WKNavigationDelegate, WKUIDelegate>
 @property (nonatomic, strong) WKWebView *web;
 @property (nonatomic, strong) UILabel *tip;
@@ -257,6 +324,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
     WKWebViewConfiguration *c = [WKWebViewConfiguration new];
     c.allowsInlineMediaPlayback = YES;
     [c.userContentController addScriptMessageHandler:[CKBridge new] name:@"ck"];
+    [c.userContentController addScriptMessageHandlerWithReply:[CKAuth new] contentWorld:WKContentWorld.pageWorld name:@"auth"];
     self.web = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:c];
     self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.web.navigationDelegate = self;

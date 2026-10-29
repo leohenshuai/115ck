@@ -1224,6 +1224,22 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
 #tabTmdb > .card{ padding-top:6px; }
 .tm-nav{ margin-top:0; }
 
+/* ===== ios26e:面容解锁界面 ===== */
+#lockOverlay.faceui .card > :not(#faceBox){ display:none !important; }
+#faceBox{ display:flex; flex-direction:column; gap:12px; text-align:center; padding:8px 2px 2px; }
+#faceBox h2{ margin:0; font-size:21px; font-weight:700; letter-spacing:-.01em; color:#f2f6ff; }
+#faceBox p{ margin:0; font-size:13px; line-height:1.6; color:rgba(220,230,245,.62); }
+#faceBox .fb-err{ min-height:18px; font-size:13px; color:#ff8f88; }
+#faceBox button{ width:100%; min-height:48px; }
+#faceBox input{ width:100%; }
+#faceBox .fb-ico{ position:relative; width:72px; height:72px; margin:4px auto 0; border-radius:24px;
+  background:linear-gradient(180deg,rgba(120,178,255,.42),rgba(64,126,245,.22));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.3), 0 10px 24px rgba(47,111,232,.3); }
+#faceBox .fb-ico::before{ content:""; position:absolute; left:16px; top:16px; right:16px; bottom:16px; background:#d6e7ff;
+  -webkit-mask:var(--ic) center/contain no-repeat; mask:var(--ic) center/contain no-repeat; }
+#faceBox .fb-ico{ --ic:url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%271.8%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M4%208V6a2%202%200%200%201%202-2h2M16%204h2a2%202%200%200%201%202%202v2M20%2016v2a2%202%200%200%201-2%202h-2M8%2020H6a2%202%200%200%201-2-2v-2%27%2F%3E%3Cpath%20d%3D%27M9%2010v1.5M15%2010v1.5M12%2010v3.5h-1M9%2016c.9.8%201.9%201.2%203%201.2s2.1-.4%203-1.2%27%2F%3E%3C%2Fsvg%3E"); }
+#faceBox h2::before{ display:none; }
+
 </style>
 </head>
 <body>
@@ -2078,7 +2094,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
       });
   }
 
-  function isSetUp() { return !!localStorage.getItem(SALT_KEY); }
+  function isSetUp() { return !!localStorage.getItem(SALT_KEY) || !!localStorage.getItem("ck115_face_v1"); }
   function isUnlocked() { return !!masterKey; }
 
   function setUp(password) {
@@ -2233,7 +2249,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     masterKey = null;
     if (window.secretsLocked) window.secretsLocked();
     if (window.ckManagerLocked) window.ckManagerLocked();
-    showLock();
+    if (faceMode) { faceShow(hiddenAt > 0); } else { showLock(); }
     if (window.addLog) window.addLog("已锁定，内存中的 CK 明文已清除", "warn");
   }
 
@@ -2255,8 +2271,155 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     lock: lock
   };
 
-  // 页面一打开即显示锁定/设置界面
-  showLock();
+  /* ---------- 面容 ID 解锁(原生桥;无原生桥时仍用主密码) ---------- */
+  var FACE_FLAG = "ck115_face_v1";
+  var FACE_VER = "ck115_face_ver";
+  var FACE_BAK = "ck115_pre_face_backup";
+  var faceMode = false, faceKeyObj = null, faceBox = null, faceBusy = false, faceStore = "";
+
+  function hasNative() {
+    return !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.auth);
+  }
+  function fEl(tag, cls, txt) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (txt) e.textContent = txt;
+    return e;
+  }
+  function fBtn(cls, txt, fn) {
+    var b = fEl("button", cls, txt);
+    b.type = "button";
+    b.addEventListener("click", fn);
+    return b;
+  }
+  function faceRender(mode, msg) {
+    var card = overlay.querySelector(".card");
+    if (!card) return;
+    if (!faceBox) { faceBox = fEl("div", ""); faceBox.id = "faceBox"; card.appendChild(faceBox); }
+    overlay.classList.add("faceui");
+    while (faceBox.firstChild) faceBox.removeChild(faceBox.firstChild);
+    var err = fEl("div", "fb-err", msg || "");
+    faceBox.appendChild(fEl("div", "fb-ico"));
+    if (mode === "auth") {
+      faceBox.appendChild(fEl("h2", "", "解锁 115CK"));
+      faceBox.appendChild(fEl("p", "", "使用面容 ID 或设备密码解锁。CK 与设置已加密存储。"));
+      faceBox.appendChild(err);
+      var go = fBtn("btn-primary", faceBusy ? "验证中…" : "使用面容 ID 解锁", faceAuth);
+      go.id = "faceGo";
+      go.disabled = faceBusy;
+      faceBox.appendChild(go);
+    } else if (mode === "migrate") {
+      faceBox.appendChild(fEl("h2", "", "升级到面容解锁"));
+      faceBox.appendChild(fEl("p", "", "检测到旧的主密码数据。输入一次旧主密码完成升级,之后只用面容 ID。"));
+      var inp = fEl("input", "");
+      inp.type = "password";
+      inp.id = "faceOld";
+      inp.placeholder = "旧主密码";
+      faceBox.appendChild(inp);
+      faceBox.appendChild(err);
+      var ok = fBtn("btn-primary", "验证并升级", function () { faceMigrate(inp.value, err, ok); });
+      ok.id = "faceMig";
+      faceBox.appendChild(ok);
+      inp.addEventListener("keydown", function (e) { if (e.key === "Enter") ok.click(); });
+      faceBox.appendChild(fBtn("btn-ghost", "忘记旧密码:清空数据并继续", faceWipe));
+      setTimeout(function () { inp.focus(); }, 50);
+    } else {
+      faceBox.appendChild(fEl("h2", "", "无法解密已存数据"));
+      faceBox.appendChild(fEl("p", "", "系统保存的密钥与现有加密数据不匹配,可能是重装或更换了签名。可以重试,或清空加密数据后重新开始。"));
+      faceBox.appendChild(err);
+      faceBox.appendChild(fBtn("btn-primary", "重试", faceAuth));
+      faceBox.appendChild(fBtn("btn-ghost", "清空加密数据并重新开始", faceWipe));
+    }
+  }
+  function faceShow(auto) {
+    overlay.classList.add("show");
+    setAppInert(true);
+    faceRender("auth", "");
+    if (auto) setTimeout(faceAuth, 250);
+  }
+  function faceAuth() {
+    if (faceBusy) return;
+    var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.auth;
+    if (!h) { faceRender("auth", "当前环境没有原生验证接口"); return; }
+    faceBusy = true;
+    faceRender("auth", "");
+    h.postMessage({ op: "key" }).then(function (r) {
+      faceBusy = false;
+      if (!r || !r.key) { faceRender("auth", (r && r.err) ? String(r.err) : "验证未通过"); return null; }
+      if (r.noauth && window.addLog) window.addLog("设备未设置锁屏密码,已跳过身份验证", "warn");
+      faceStore = r.store || "";
+      return crypto.subtle.importKey("raw", b64decode(r.key), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]).then(faceGotKey);
+    }).catch(function (e) {
+      faceBusy = false;
+      faceRender("auth", "验证失败:" + (e && e.message ? e.message : e));
+    });
+  }
+  function faceGotKey(k) {
+    faceKeyObj = k;
+    var flag = localStorage.getItem(FACE_FLAG), ver = localStorage.getItem(FACE_VER);
+    if (flag && ver) {
+      return decryptText(k, ver).then(function (t) {
+        if (t === VERIFIER_TEXT) faceFinish(k); else faceRender("mismatch", "");
+      }).catch(function () { faceRender("mismatch", ""); });
+    }
+    if (localStorage.getItem(SALT_KEY)) { faceRender("migrate", ""); return null; }
+    if (localStorage.getItem(DATA_KEY) || localStorage.getItem(SECRETS_KEY)) { faceRender("mismatch", ""); return null; }
+    return faceInit(k);
+  }
+  function faceInit(k) {
+    return encryptText(k, VERIFIER_TEXT).then(function (v) {
+      localStorage.setItem(FACE_VER, v);
+      localStorage.setItem(FACE_FLAG, "1");
+      faceFinish(k);
+    });
+  }
+  function faceFinish(k) {
+    masterKey = k;
+    faceBusy = false;
+    if (faceBox) { while (faceBox.firstChild) faceBox.removeChild(faceBox.firstChild); }
+    overlay.classList.remove("faceui");
+    try { afterUnlock(); } catch (e) { if (window.addLog) window.addLog("解锁回调异常:" + e.message, "error"); }
+    if (window.addLog && faceStore) window.addLog("面容解锁完成,密钥存储:" + faceStore, "success");
+  }
+  function faceMigrate(pwd, errEl, btn) {
+    if (!pwd) { errEl.textContent = "请输入旧主密码"; return; }
+    btn.disabled = true;
+    errEl.textContent = "";
+    unlock(pwd).then(function (ok) {
+      if (!ok) { btn.disabled = false; errEl.textContent = "密码错误,请重试"; return null; }
+      var oldKey = masterKey;
+      var encList = localStorage.getItem(DATA_KEY), encSec = localStorage.getItem(SECRETS_KEY);
+      try {
+        localStorage.setItem(FACE_BAK, JSON.stringify({ salt: localStorage.getItem(SALT_KEY), ver: localStorage.getItem(VER_KEY), list: encList, sec: encSec, t: Date.now() }));
+      } catch (e) { /* 备份失败不阻塞 */ }
+      function re(enc) {
+        if (!enc) return Promise.resolve(null);
+        return decryptText(oldKey, enc).then(function (t) { return encryptText(faceKeyObj, t); });
+      }
+      return Promise.all([re(encList), re(encSec), encryptText(faceKeyObj, VERIFIER_TEXT)]).then(function (r) {
+        if (r[0]) localStorage.setItem(DATA_KEY, r[0]);
+        if (r[1]) localStorage.setItem(SECRETS_KEY, r[1]);
+        localStorage.setItem(FACE_VER, r[2]);
+        localStorage.setItem(FACE_FLAG, "1");
+        localStorage.removeItem(SALT_KEY);
+        localStorage.removeItem(VER_KEY);
+        faceFinish(faceKeyObj);
+      });
+    }).catch(function (e) {
+      masterKey = null;
+      btn.disabled = false;
+      errEl.textContent = "升级失败,旧数据未改动:" + (e && e.message ? e.message : e);
+    });
+  }
+  function faceWipe() {
+    if (!confirm("将清空本机已加密保存的 CK 与设置(TMDB 密钥、通知令牌等),无法恢复。确定继续?")) return;
+    clearSecureData();
+    [SALT_KEY, VER_KEY, FACE_BAK, FACE_VER, FACE_FLAG].forEach(function (k) { localStorage.removeItem(k); });
+    masterKey = null;
+    faceInit(faceKeyObj).catch(function (e) { faceRender("auth", "初始化失败:" + (e && e.message ? e.message : e)); });
+  }
+
+  if (hasNative()) { faceMode = true; faceShow(true); } else { showLock(); }
 })();
 </script>
 
