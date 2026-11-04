@@ -2836,7 +2836,8 @@ def _ai_endpoint(base_url):
 
 def _ai_chat(cfg, user_text, timeout=30):
     body = json.dumps({
-        "model": cfg["model"], "temperature": 0, "max_tokens": 300,
+        "model": cfg["model"], "temperature": 0, "max_tokens": 2000,
+        "response_format": {"type": "json_object"},
         "messages": [{"role": "system", "content": AI_SYSTEM_PROMPT},
                      {"role": "user", "content": user_text}]}, ensure_ascii=False).encode("utf-8")
     req = Request(_ai_endpoint(cfg["base_url"]), data=body, method="POST", headers={
@@ -2858,9 +2859,14 @@ def _ai_chat(cfg, user_text, timeout=30):
     except (ValueError, json.JSONDecodeError):
         raise ValueError("AI 接口返回格式异常")
     try:
-        return str(data["choices"][0]["message"]["content"] or "")
+        msg = data["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
         raise ValueError("AI 接口返回格式异常")
+    content = str(msg.get("content") or "")
+    if "{" not in content:
+        # 推理模型正文为空时，JSON 可能只出现在思考内容里
+        content = content + "\n" + str(msg.get("reasoning_content") or "")
+    return content
 
 
 def _ai_parse_reply(text):
@@ -7370,11 +7376,12 @@ class Handler(BaseHTTPRequestHandler):
                 sample = str(params.get("sample") or "").strip()[:200] or \
                     "[字幕组] 进击的巨人 最终季 - 76 [1080p][简繁内封]"
                 try:
-                    info = _ai_parse_reply(_ai_chat(cfg, _ai_input_text(sample, ""), timeout=40))
+                    raw_reply = _ai_chat(cfg, _ai_input_text(sample, ""), timeout=60)
+                    info = _ai_parse_reply(raw_reply)
                 except ValueError as exc:
                     return self._send_error(str(exc)[:180])
                 if not info:
-                    return self._send_error("模型回复不是有效 JSON，请换一个更适合的模型")
+                    return self._send_error("模型回复不是有效 JSON：" + (raw_reply.strip().replace("\n", " ")[:80] or "（空回复）"))
                 self._send(json.dumps({"state": 1, "sample": sample, "result": info},
                                       ensure_ascii=False).encode("utf-8"))
             elif path == "/api115/media_hook/refresh":
