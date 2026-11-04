@@ -1642,6 +1642,25 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     </div>
   </details>
   <details class="tmdb-config">
+    <summary>AI 辅助识别</summary>
+    <div class="tmdb-config-body">
+      <div class="settings-group">
+        <label class="setting-switch-row"><span class="setting-copy"><span class="setting-title">命名不规范时用 AI 辅助识别</span><span class="setting-desc">仅在规则解析失败、TMDB 匹配不到或匹配度偏低时调用，最终条目仍由 TMDB 确认</span></span><input type="checkbox" id="aiEnabled"><span class="ios-switch"></span></label>
+      </div>
+      <div class="form-label">接口地址（OpenAI 兼容）</div>
+      <input type="text" id="aiBaseUrl" autocomplete="off" placeholder="https://api.openai.com/v1">
+      <div class="form-label">API 密钥</div>
+      <input type="password" id="aiApiKey" autocomplete="off" placeholder="sk-...">
+      <div class="form-label">模型名称</div>
+      <input type="text" id="aiModel" autocomplete="off" placeholder="gpt-4o-mini / deepseek-chat / qwen-plus">
+      <div class="form-label">采信门槛（AI 自评置信度，0.3~0.95）</div>
+      <input type="number" id="aiMinConf" min="0.3" max="0.95" step="0.05" value="0.7">
+      <div class="tmdb-filter-note">只把文件名和所在目录最后两级名称发给模型，不发送 CK、完整路径或 TMDB 凭据；同一文件名的结果缓存 30 天，每轮最多调用 200 次，连续失败 3 次本轮自动停用。AI 识别出的条目会带「AI」标记，置信度不足的仍进入待确认。密钥只保存在本机后端。</div>
+      <div class="settings-actions"><button class="btn-primary" id="aiSaveBtn" type="button">保存设置</button><button class="btn-ghost" id="aiTestBtn" type="button">测试识别</button></div>
+      <div class="tmdb-summary" id="aiStatus">尚未测试</div>
+    </div>
+  </details>
+  <details class="tmdb-config">
     <summary>媒体库刷新</summary>
     <div class="tmdb-config-body">
       <div class="settings-group">
@@ -5938,6 +5957,50 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     $("mediaHookStatus").textContent = hook.message || "";
   }
 
+  function aiConfig() {
+    return { enabled: $("aiEnabled").checked, base_url: $("aiBaseUrl").value.trim(),
+      api_key: $("aiApiKey").value.trim(), model: $("aiModel").value.trim(),
+      min_confidence: parseFloat($("aiMinConf").value) || 0.7 };
+  }
+  function applyAiConfig(c) {
+    c = c || {};
+    $("aiEnabled").checked = !!c.enabled; $("aiBaseUrl").value = c.base_url || "";
+    $("aiApiKey").value = c.api_key || ""; $("aiModel").value = c.model || "";
+    $("aiMinConf").value = c.min_confidence || 0.7;
+  }
+  function loadAiConfig() {
+    return post("/api115/ai/config", { action: "load" }).then(function (res) {
+      if (res && res.state) applyAiConfig(res.ai);
+    }).catch(function () {});
+  }
+  function saveAiConfig(silent) {
+    return post("/api115/ai/config", { action: "save", ai: aiConfig() }).then(function (res) {
+      if (!res || !res.state) throw new Error((res && res.message) || "保存失败");
+      applyAiConfig(res.ai);
+      $("aiStatus").textContent = "设置已保存到本机后端";
+      if (!silent) window.addLog("AI 辅助识别设置已保存", "success");
+      return res;
+    }).catch(function (e) {
+      $("aiStatus").textContent = "保存失败：" + e.message;
+      window.addLog("AI 辅助识别设置保存失败：" + e.message, "error");
+      throw e;
+    });
+  }
+  function testAi() {
+    $("aiStatus").textContent = "正在测试...";
+    return saveAiConfig(true).then(function () {
+      return post("/api115/ai/test", {});
+    }).then(function (res) {
+      if (!res || !res.state) throw new Error((res && res.message) || "测试失败");
+      var r = res.result || {};
+      $("aiStatus").textContent = "测试成功：" + (r.title || "（空）") + (r.year ? " (" + r.year + ")" : "") +
+        (r.episode != null ? " S" + (r.season == null ? "?" : r.season) + "E" + r.episode : "") +
+        " / " + r.type + " / 置信度 " + r.confidence;
+    }).catch(function (e) {
+      $("aiStatus").textContent = "测试失败：" + e.message;
+    });
+  }
+
   function testMediaRefresh() {
     var testPath = $("mediaHookPrefix").value.trim() ||
       (movieDir && movieDir.path) || (tvDir && tvDir.path) || "/";
@@ -7383,7 +7446,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
         ["new_name", "media_type", "tmdb_id", "matched_title", "poster_path", "year", "file_year",
          "season", "episode", "episode_title", "confidence", "low_confidence",
          "candidates", "status", "named", "suggested_name", "warning", "error",
-         "rule_dir", "matched_alias", "matched_language", "aliases"].forEach(function (key) {
+         "rule_dir", "matched_alias", "matched_language", "aliases", "ai_assisted", "ai_title"].forEach(function (key) {
           if (fresh[key] !== undefined) candidate[key] = fresh[key];
           else delete candidate[key];
         });
@@ -7796,7 +7859,8 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
       var title = document.createElement("div"); title.className = "media-preview-title";
       title.textContent = item.matched_title || item.original;
       var sub = document.createElement("div"); sub.className = "media-preview-sub";
-      sub.textContent = [item.year, item.tmdb_id ? "TMDB " + item.tmdb_id : "", confidenceText(item)].filter(Boolean).join(" / ");
+      sub.textContent = [item.year, item.tmdb_id ? "TMDB " + item.tmdb_id : "", confidenceText(item),
+        item.ai_assisted ? "AI 辅助" + (item.ai_title ? "：" + item.ai_title : "") : ""].filter(Boolean).join(" / ");
       body.appendChild(badge); body.appendChild(title); body.appendChild(sub);
       if (item.season !== null && item.season !== undefined && item.episode !== null && item.episode !== undefined) {
         var episode = document.createElement("div"); episode.className = "media-preview-episodes";
@@ -8684,6 +8748,10 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
   $("mediaHookTestBtn").addEventListener("click", testMediaRefresh);
   $("mediaHookEnabled").addEventListener("change", function () { saveMediaHookConfig(true); });
   loadMediaHookConfig();
+  $("aiSaveBtn").addEventListener("click", function () { saveAiConfig(false).catch(function () {}); });
+  $("aiTestBtn").addEventListener("click", testAi);
+  $("aiEnabled").addEventListener("change", function () { saveAiConfig(true).catch(function () {}); });
+  loadAiConfig();
   [notifyEnabledEl, notifySptEl, notifyAppTokenEl, notifyUidEl, notifyWebhookEl,
    notifyStartEl, notifyProgressEl, notifySuccessEl, notifyErrorEl,
    notifyAttentionEl, notifySuccessModeEl, notifyHealthEl, notifyDailyEl, notifyDailyTimeEl]

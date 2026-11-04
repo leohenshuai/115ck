@@ -2746,6 +2746,203 @@ def _resolve_tmdb_id_media_type(tmdb_id, query, year_hint, original, path,
     return {"media_type": adjusted[0][1], "detail": adjusted[0][2]}
 
 
+# ---------------------------------------------------------------------------
+# AI 辅助识别：文件名不规范、TMDB 匹配不上或匹配度偏低时，让大模型从文件名/目录名
+# 抽取片名、年份、季集，再回到 TMDB 校验。AI 只提供"检索线索"，最终条目仍由 TMDB 决定。
+# 仅发送文件名与所在目录最后两级名称，不发送 CK、完整路径或 TMDB 凭据。
+# ---------------------------------------------------------------------------
+AI_CONFIG_FILE = os.path.join(BASE_DIR, "ai_config.json")
+AI_DEFAULT = {"enabled": False, "base_url": "", "api_key": "", "model": "", "min_confidence": 0.7}
+AI_CALLS_PER_RUN = 200
+AI_CACHE_TTL = 30 * 86400
+AI_SYSTEM_PROMPT = (
+    "你是影视资源文件名识别助手。根据给出的文件名和所在目录名，识别它对应的影视作品。"
+    "只输出一个 JSON 对象，不要任何解释，字段：\n"
+    '{"title":"作品名，优先中文通用译名，没有则用原名；不含年份、季集、字幕组、清晰度、编码、发布组",'
+    '"original_title":"原名（英文/日文等），不知道留空",'
+    '"year":"首播/上映年份4位数字，不确定留空",'
+    '"type":"movie|tv|anime|unknown",'
+    '"season":季号整数或null,"episode":集号整数或null,"confidence":0到1的小数}\n'
+    "规则：不要凭空编造；文件名里没有集号就填 null；特典/SP/OVA 的 season 填 0；"
+    "文件名信息不足时可参考目录名；完全无法判断时 title 为空且 confidence 为 0。")
+
+
+def _load_ai_config():
+    try:
+        with open(AI_CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return dict(AI_DEFAULT, **data) if isinstance(data, dict) else dict(AI_DEFAULT)
+    except Exception:
+        return dict(AI_DEFAULT)
+
+
+def _save_ai_config(config):
+    config = config if isinstance(config, dict) else {}
+    current = _load_ai_config()
+    saved = dict(current)
+    saved["enabled"] = bool(config.get("enabled"))
+    for key in ("base_url", "api_key", "model"):
+        value = config.get(key)
+        if value is None:
+            continue
+        value = str(value).strip()
+        if key == "api_key" and ("\u2022" in value):
+            continue  # 掩码回传：保留原密钥
+        saved[key] = value[:500]
+    try:
+        saved["min_confidence"] = min(max(float(config.get("min_confidence") or
+                                              current.get("min_confidence") or 0.7), 0.3), 0.95)
+    except (TypeError, ValueError):
+        saved["min_confidence"] = 0.7
+    url = str(saved.get("base_url") or "").strip()
+    if url:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("AI 接口地址必须是 http/https 完整网址")
+    tmp = AI_CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(saved, f, ensure_ascii=False)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, AI_CONFIG_FILE)
+    return saved
+
+
+def _masked_ai_config():
+    config = dict(_load_ai_config())
+    if config.get("api_key"):
+        config["api_key"] = "••••••" + str(config["api_key"])[-4:]
+    return config
+
+
+def _ai_active_config():
+    """启用且配置完整才返回配置，否则返回 None（调用方据此完全跳过 AI）。"""
+    if "unittest" in sys.modules:
+        return None
+    cfg = _load_ai_config()
+    if cfg.get("enabled") and cfg.get("base_url") and cfg.get("api_key") and cfg.get("model"):
+        return cfg
+    return None
+
+
+def _ai_endpoint(base_url):
+    url = str(base_url or "").strip().rstrip("/")
+    if url.endswith("/chat/completions"):
+        return url
+    return url + "/chat/completions"
+
+
+def _ai_chat(cfg, user_text, timeout=30):
+    body = json.dumps({
+        "model": cfg["model"], "temperature": 0, "max_tokens": 300,
+        "messages": [{"role": "system", "content": AI_SYSTEM_PROMPT},
+                     {"role": "user", "content": user_text}]}, ensure_ascii=False).encode("utf-8")
+    req = Request(_ai_endpoint(cfg["base_url"]), data=body, method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json",
+        "Authorization": "Bearer " + str(cfg["api_key"]), "User-Agent": "115-TMDB-Renamer/1.0"})
+    try:
+        with urlopen(req, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+    except HTTPError as exc:
+        if exc.code in (401, 403):
+            raise ValueError("AI 接口密钥无效或无权限")
+        if exc.code == 404:
+            raise ValueError("AI 接口地址或模型不存在（HTTP 404）")
+        if exc.code == 429:
+            raise ValueError("AI 接口请求过于频繁（HTTP 429）")
+        raise ValueError("AI 接口返回 HTTP %d" % exc.code)
+    except (URLError, TimeoutError, socket.timeout, ConnectionError, OSError):
+        raise ValueError("无法连接 AI 接口，请检查网络或地址")
+    except (ValueError, json.JSONDecodeError):
+        raise ValueError("AI 接口返回格式异常")
+    try:
+        return str(data["choices"][0]["message"]["content"] or "")
+    except (KeyError, IndexError, TypeError):
+        raise ValueError("AI 接口返回格式异常")
+
+
+def _ai_parse_reply(text):
+    """从模型回复里取第一个 JSON 对象并规范化；解析失败返回 None。"""
+    text = re.sub(r"(?s)<think>.*?</think>", "", str(text or ""))
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        raw = json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    def _int(value, lo, hi):
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return None
+        return number if lo <= number <= hi else None
+    year = str(raw.get("year") or "").strip()
+    kind = str(raw.get("type") or "unknown").strip().lower()
+    try:
+        confidence = min(max(float(raw.get("confidence") or 0), 0.0), 1.0)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return {
+        "title": str(raw.get("title") or "").strip()[:100],
+        "original_title": str(raw.get("original_title") or "").strip()[:100],
+        "year": year if re.fullmatch(r"(?:19|20)\d{2}", year) else "",
+        "type": kind if kind in ("movie", "tv", "anime") else "unknown",
+        "season": _int(raw.get("season"), 0, 99), "episode": _int(raw.get("episode"), 0, 9999),
+        "confidence": confidence}
+
+
+def _ai_input_text(original, path):
+    tail = [p for p in re.split(r"[/\\]+", str(path or "")) if p.strip()][-2:]
+    return "目录：%s\n文件名：%s" % ("/".join(tail) or "（无）", original)
+
+
+def _ai_identify(original, path, cfg, budget):
+    """识别单个文件名；结果缓存 30 天，失败只记诊断并返回 None，绝不影响原有流程。"""
+    if not cfg:
+        return None
+    text = _ai_input_text(original, path)
+    key = _cache_hash("ai-v1", cfg["model"], text)
+    try:
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            row = db.execute("SELECT payload,expires_at FROM tmdb_cache WHERE cache_key=?", (key,)).fetchone()
+        if row and float(row["expires_at"]) > time.time():
+            cached = json.loads(row["payload"])
+            if isinstance(cached, dict):
+                return cached
+    except Exception:
+        pass
+    if budget is not None:
+        if budget.get("left", 0) <= 0 or budget.get("failed", 0) >= 3:
+            return None
+        budget["left"] = budget.get("left", 0) - 1
+    try:
+        info = _ai_parse_reply(_ai_chat(cfg, text))
+    except ValueError as exc:
+        if budget is not None:
+            budget["failed"] = budget.get("failed", 0) + 1  # 连续失败 3 次本轮不再调用，避免卡住
+        _record_diagnostic("warning", "ai_identify", "AI 识别失败", {
+            "filename": str(original)[:120], "reason": str(exc)[:120]})
+        return None
+    if budget is not None:
+        budget["failed"] = 0
+    if not info:
+        return None
+    try:
+        with ORGANIZER_LOCK, _organizer_db() as db:
+            db.execute("INSERT OR REPLACE INTO tmdb_cache(cache_key,payload,expires_at,updated_at) VALUES (?,?,?,?)",
+                       (key, _stable_json(info), time.time() + AI_CACHE_TTL, time.time()))
+            db.commit()
+    except Exception:
+        pass
+    return info
+
+
 def build_tmdb_proposals(params):
     token = str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip()
     language = str(params.get("language") or "zh-CN").strip()
@@ -2797,6 +2994,9 @@ def build_tmdb_proposals(params):
             episode_context_dirs.add((str(candidate.get("source_cid") or ""),
                                       candidate_path.casefold()))
     proposals = []
+    ai_cfg = _ai_active_config()
+    ai_budget = {"left": AI_CALLS_PER_RUN, "failed": 0}
+    ai_min = float((ai_cfg or {}).get("min_confidence") or 0.7)
     for index, item in enumerate(files):
         fid = str((item or {}).get("fid") or "").strip()
         original = str((item or {}).get("name") or "")
@@ -3028,6 +3228,17 @@ def build_tmdb_proposals(params):
                                       not trusted_folder_sequence and (
             (episode_hint and (media_mode == "auto" or selected_series_type)) or
             (selected_series_type and not parsed.get("episode_marker"))))
+        ai_info, ai_used = None, False
+        if should_confirm_episode and ai_cfg:
+            # 文件名没有明确季集：让 AI 从文件名/目录名判断，置信度够高才放行，否则仍转人工确认。
+            ai_info = _ai_identify(original, path, ai_cfg, ai_budget)
+            if (ai_info and ai_info["title"] and ai_info["confidence"] >= ai_min and
+                    ai_info["episode"] is not None and ai_info["type"] in ("tv", "anime")):
+                parsed["episode"] = ai_info["episode"]
+                parsed["season"] = (ai_info["season"] if ai_info["season"] is not None
+                                    else (parsed["season"] if parsed["season"] is not None
+                                          else item_default_season))
+                should_confirm_episode = False
         if should_confirm_episode:
             if not episode_hint:
                 episode_hint = {
@@ -3070,6 +3281,11 @@ def build_tmdb_proposals(params):
         if media_type == "auto":
             media_type = "tv" if parsed["season"] is not None and parsed["episode"] is not None else "movie"
         query = target_query or parsed["query"]
+        if ai_info and ai_info["title"] and ai_info["confidence"] >= ai_min and not target_query:
+            query = ai_info["title"]
+            ai_used = True
+            if not parsed["year"] and ai_info["year"]:
+                parsed["year"] = ai_info["year"]
         effective_target_id = item_target_id or _correction_get(query, media_type, parsed.get("year"))
         # 记忆只在"用户明确指定了 ID"时写入；批量指定同一个 ID 时，只记与该条目标题
         # 真正相近的文件名，避免把每个文件的 query 都映射到同一部剧而污染记忆库。
@@ -3097,13 +3313,49 @@ def build_tmdb_proposals(params):
                                             "sim": round(_sim, 2)})
                         effective_target_id, selected, confidence = None, None, 0.0
             if selected is None:
+                if not query and ai_cfg and not ai_info and not target_query:
+                    ai_info = _ai_identify(original, path, ai_cfg, ai_budget)
+                    if ai_info and ai_info["title"] and ai_info["confidence"] >= ai_min:
+                        query, ai_used = ai_info["title"], True
+                        parsed["year"] = parsed["year"] or ai_info["year"]
                 if not query:
                     raise ValueError("无法从文件名提取片名，请填写 TMDB 链接或搜索标题")
                 selected, candidates, confidence = _tmdb_pick(
                     query, media_type, token, language, parsed["year"], search_cache,
                     prefer_ja=(media_mode == "anime"))
+                if ai_cfg and not ai_used and not target_query and (not selected or confidence < 0.56):
+                    # 规则解析找不到/匹配度低 → 请 AI 重新抽取片名再回 TMDB 校验，取更高者。
+                    if not ai_info:
+                        ai_info = _ai_identify(original, path, ai_cfg, ai_budget)
+                    if ai_info and ai_info["title"] and ai_info["confidence"] >= ai_min:
+                        ai_type = media_type
+                        if media_mode == "auto" and not item_target_type and ai_info["type"] != "unknown":
+                            ai_type = "movie" if ai_info["type"] == "movie" else "tv"
+                        ai_year = ai_info["year"] or parsed["year"]
+                        best = (selected, candidates, confidence, ai_info["title"])
+                        for ai_q in [x for x in (ai_info["title"], ai_info["original_title"]) if x]:
+                            sel2, cand2, conf2 = _tmdb_pick(
+                                ai_q, ai_type, token, language, ai_year, search_cache,
+                                prefer_ja=(media_mode == "anime"))
+                            if sel2 and (not best[0] or conf2 > best[2]):
+                                best = (sel2, cand2, conf2, ai_q)
+                        if best[0] is not selected:
+                            selected, candidates, confidence, query = best
+                            ai_used = True
+                            media_type = ai_type
+                            parsed["year"] = parsed["year"] or ai_info["year"]
+                            if media_type == "tv" and (parsed["season"] is None or parsed["episode"] is None) \
+                                    and ai_info["episode"] is not None:
+                                parsed["episode"] = ai_info["episode"]
+                                parsed["season"] = (ai_info["season"] if ai_info["season"] is not None
+                                                    else item_default_season)
                 if not selected:
-                    raise ValueError("TMDB 未找到匹配结果")
+                    raise ValueError("TMDB 未找到匹配结果" + ("（AI 辅助也未能识别）" if ai_info else ""))
+                if ai_used:
+                    _record_diagnostic("info", "ai_identify", "AI 辅助识别生效", {
+                        "filename": original[:120], "ai_title": str(query)[:80],
+                        "picked": str(selected.get("title") or selected.get("name") or "")[:80],
+                        "score": round(confidence, 3)})
 
             if media_type == "tv" and media_mode == "anime":
                 media_type = "anime"  # 用户强制指定为动漫
@@ -3183,6 +3435,7 @@ def build_tmdb_proposals(params):
                 "suggested_name": suggested_name if classify_named_no_id else "", "error": "",
                 "source_cid": str((item or {}).get("source_cid") or ""),
                 "parsed_query": str(parsed.get("query") or ""),
+                "ai_assisted": bool(ai_used), "ai_title": str(query)[:100] if ai_used else "",
                 "tmdb_tags": _tmdb_tag_names(selected),
                 "tag_hint": _tag_hint(selected, media_type,
                                       parsed["season"] is not None and parsed["episode"] is not None),
@@ -6461,6 +6714,7 @@ class Handler(BaseHTTPRequestHandler):
                         "/api115/failures/retry", "/api115/failures/clear",
                         "/api115/failures/retry-group", "/api115/failures/reconcile",
                         "/api115/media_hook/config", "/api115/media_hook/refresh",
+                        "/api115/ai/config", "/api115/ai/test",
                         "/api115/tmdb/scan/start", "/api115/tmdb/scan/status",
                         "/api115/tmdb/scan/cancel",
                         "/api115/tmdb/preview", "/api115/tmdb/preview/start",
@@ -7097,6 +7351,31 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._send_error(str(exc)[:180])
                 self._send(json.dumps({"state": 1, "hook": _masked_media_hook_config()},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/ai/config":
+                action = str(params.get("action") or "load")
+                try:
+                    if action == "save":
+                        _save_ai_config(params.get("ai") or {})
+                    elif action == "clear" and os.path.exists(AI_CONFIG_FILE):
+                        os.remove(AI_CONFIG_FILE)
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:180])
+                self._send(json.dumps({"state": 1, "ai": _masked_ai_config()},
+                                      ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/ai/test":
+                cfg = dict(_load_ai_config())
+                if not (cfg.get("base_url") and cfg.get("api_key") and cfg.get("model")):
+                    return self._send_error("请先填写并保存接口地址、密钥和模型")
+                sample = str(params.get("sample") or "").strip()[:200] or \
+                    "[字幕组] 进击的巨人 最终季 - 76 [1080p][简繁内封]"
+                try:
+                    info = _ai_parse_reply(_ai_chat(cfg, _ai_input_text(sample, ""), timeout=40))
+                except ValueError as exc:
+                    return self._send_error(str(exc)[:180])
+                if not info:
+                    return self._send_error("模型回复不是有效 JSON，请换一个更适合的模型")
+                self._send(json.dumps({"state": 1, "sample": sample, "result": info},
                                       ensure_ascii=False).encode("utf-8"))
             elif path == "/api115/media_hook/refresh":
                 # 手动/外部触发：paths 为空时用最近一次整理的目标目录
