@@ -2994,6 +2994,28 @@ def _ai_run_test(cfg, samples, token, language):
                         "year": str(top.get("release_date") or top.get("first_air_date") or "")[:4],
                         "score": round(score, 2)}
                     row["verdict"] = "ok" if score >= 0.56 else "low"
+                    if kind == "tv" and info["episode"] is not None:
+                        # 校验季集：季未给出时按第 1 季试；到 TMDB 查该集是否存在并取集名
+                        season = info["season"] if info["season"] is not None else 1
+                        ep_check = {"season": season, "episode": info["episode"],
+                                    "season_guessed": info["season"] is None}
+                        try:
+                            sdata = _tmdb_get("tv/%s/season/%d" % (top.get("id"), season), token,
+                                              {"language": language})
+                            eps = {int(e.get("episode_number")): e for e in sdata.get("episodes", [])
+                                   if e.get("episode_number") is not None}
+                            ep = eps.get(info["episode"])
+                            ep_check["season_episodes"] = len(eps)
+                            ep_check["found"] = bool(ep)
+                            ep_check["episode_title"] = (ep or {}).get("name") or ""
+                            if not ep and row["verdict"] == "ok":
+                                row["verdict"] = "ep_miss"
+                        except Exception as exc:
+                            ep_check["found"] = None
+                            ep_check["error"] = str(exc)[:60] if isinstance(exc, ValueError) else type(exc).__name__
+                        row["episode_check"] = ep_check
+                    elif kind == "tv":
+                        row["verdict"] = "no_episode" if row["verdict"] == "ok" else row["verdict"]
                 else:
                     row["verdict"] = "tmdb_miss"
             except Exception as exc:

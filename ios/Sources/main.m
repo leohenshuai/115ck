@@ -347,6 +347,41 @@ static NSData *CKWav(const CKSeg *s, int n) {
 }
 @end
 
+@interface CKSave : NSObject <WKScriptMessageHandler>
+@end
+
+@implementation CKSave
+- (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m {
+    if (![m.body isKindOfClass:NSDictionary.class]) return;
+    NSString *name = m.body[@"name"], *b64 = m.body[@"b64"];
+    if (![name isKindOfClass:NSString.class] || ![b64 isKindOfClass:NSString.class] || !b64.length) return;
+    name = name.lastPathComponent;
+    if (!name.length) name = @"115ck_export";
+    NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!d.length) return;
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"exports"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *path = [dir stringByAppendingPathComponent:name];
+    if (![d writeToFile:path atomically:YES]) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *w = nil;
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if ([sc isKindOfClass:UIWindowScene.class]) {
+                for (UIWindow *x in ((UIWindowScene *)sc).windows) if (x.isKeyWindow) { w = x; break; }
+            }
+            if (w) break;
+        }
+        UIViewController *top = w.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        if (!top) return;
+        UIActivityViewController *a = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+        a.popoverPresentationController.sourceView = top.view;
+        a.popoverPresentationController.sourceRect = CGRectMake(top.view.bounds.size.width / 2, top.view.bounds.size.height / 2, 1, 1);
+        [top presentViewController:a animated:YES completion:nil];
+    });
+}
+@end
+
 @interface VC : UIViewController <WKNavigationDelegate, WKUIDelegate>
 @property (nonatomic, strong) WKWebView *web;
 @property (nonatomic, strong) UILabel *tip;
@@ -366,6 +401,29 @@ static NSData *CKWav(const CKSeg *s, int n) {
     [c.userContentController addScriptMessageHandlerWithReply:[CKAuth new] contentWorld:WKContentWorld.pageWorld name:@"auth"];
     static CKNotify *gNotify; gNotify = [CKNotify new];
     [c.userContentController addScriptMessageHandler:gNotify name:@"sysnotify"];
+    static CKSave *gSave; gSave = [CKSave new];
+    [c.userContentController addScriptMessageHandler:gSave name:@"savefile"];
+    NSString *shim =
+        @"(function(){\n"
+        @"  if (window.__ckSaveShim) return; window.__ckSaveShim = true;\n"
+        @"  var orig = HTMLAnchorElement.prototype.click;\n"
+        @"  HTMLAnchorElement.prototype.click = function () {\n"
+        @"    var a = this;\n"
+        @"    if (a.hasAttribute(\"download\") && /^blob:/.test(a.href)) {\n"
+        @"      fetch(a.href).then(function (r) { return r.blob(); }).then(function (b) {\n"
+        @"        var fr = new FileReader();\n"
+        @"        fr.onload = function () {\n"
+        @"          var u = String(fr.result || \"\");\n"
+        @"          window.webkit.messageHandlers.savefile.postMessage({ name: a.getAttribute(\"download\") || \"export\", b64: u.substring(u.indexOf(\",\") + 1) });\n"
+        @"        };\n"
+        @"        fr.readAsDataURL(b);\n"
+        @"      });\n"
+        @"      return;\n"
+        @"    }\n"
+        @"    return orig.apply(this, arguments);\n"
+        @"  };\n"
+        @"})();\n";
+    [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:shim injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
     self.web = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:c];
     self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.web.navigationDelegate = self;

@@ -5998,7 +5998,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
       return post("/api115/ai/test", { samples: samples, tmdb_token: tmdbTokenValue() });
     }).then(function (res) {
       if (!res || !res.state) throw new Error((res && res.message) || "测试失败");
-      var names = { ok: "✅ 可用", low: "⚠️ 匹配度低", tmdb_miss: "❌ TMDB 无结果", ai_only: "⚠️ 未校验",
+      var names = { ok: "✅ 可用", low: "⚠️ 匹配度低", tmdb_miss: "❌ TMDB 无结果", ep_miss: "⚠️ 片名对但 TMDB 无此集", no_episode: "⚠️ 剧集但 AI 没给集号", ai_only: "⚠️ 未校验",
                     no_title: "❌ AI 未识别", fail: "❌ 失败" };
       var total = 0;
       res.results.forEach(function (r) { total += r.ms || 0; });
@@ -6013,6 +6013,15 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
         if (r.ai) lines.push("AI：" + (ai.title || "（空）") + (ai.year ? " (" + ai.year + ")" : "") + " / " + ai.type +
           (ai.episode != null ? " / S" + (ai.season == null ? "?" : ai.season) + "E" + ai.episode : "") + " / 自评 " + ai.confidence);
         if (r.tmdb) lines.push("TMDB：" + tm.title + " (" + tm.year + ") id " + tm.id + " / 匹配度 " + tm.score);
+        var ec = r.episode_check;
+        if (ec) {
+          if (ec.found === true) lines.push("季集校验：S" + ec.season + "E" + ec.episode + " 存在，集名「" + (ec.episode_title || "无") + "」" +
+            (ec.season_guessed ? "（AI 没给季，按第 1 季校验）" : ""));
+          else if (ec.found === false) lines.push("季集校验：TMDB 第 " + ec.season + " 季共 " + ec.season_episodes + " 集，没有第 " + ec.episode + " 集" +
+            (ec.season_guessed ? "（AI 没给季，按第 1 季校验，可能季不对）" : ""));
+          else lines.push("季集校验失败：" + (ec.error || ""));
+        }
+        if (r.verdict === "no_episode") lines.push("文件名里没有集号，实际整理时会转人工确认");
         if (r.error) lines.push("原因：" + r.error);
         if (r.verdict === "fail" && r.raw) lines.push("模型原文：" + r.raw);
         lines.forEach(function (l) { var p = document.createElement("div"); p.textContent = l; d.appendChild(p); });
