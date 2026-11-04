@@ -2949,6 +2949,61 @@ def _ai_identify(original, path, cfg, budget):
     return info
 
 
+AI_TEST_SAMPLES = [
+    "[LoliHouse] 巨人 第五话 [WebRip 1080p HEVC-10bit AAC].mkv",
+    "[字幕组] 进击的巨人 最终季 - 76 [1080p][简繁内封]",
+    "Avengers.Endgame.2019.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-FGT.mkv",
+    "狂飙.The.Knockout.EP12.2023.WEB-DL.4K.H265.AAC-HHWEB.mp4",
+    "盗梦空间 国英双语 BD1080P 中英字幕",
+    "[Nekomoe kissaten][Spy x Family][07][1080p][JPSC].mp4",
+    "名侦探柯南 第1050集 国语版.mp4",
+    "Breaking Bad S03E07 One Minute 720p.mkv",
+]
+
+
+def _ai_run_test(cfg, samples, token, language):
+    """逐条调用 AI，再回 TMDB 检索校验，返回每条的耗时与结论，用于判断 AI 识别是否可用。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(sample):
+        t0 = time.time()
+        row = {"sample": sample, "verdict": "fail", "ms": 0, "error": "", "raw": ""}
+        try:
+            raw = _ai_chat(cfg, _ai_input_text(sample, ""), timeout=60)
+            row["raw"] = raw.strip().replace("\n", " ")[:120]
+            info = _ai_parse_reply(raw)
+        except ValueError as exc:
+            row["ms"] = int((time.time() - t0) * 1000)
+            row["error"] = str(exc)[:120]
+            return row
+        row["ms"] = int((time.time() - t0) * 1000)
+        if not info:
+            row["error"] = "回复不是有效 JSON"
+            return row
+        row["ai"] = info
+        row["verdict"] = "no_title" if not info["title"] else "ai_only"
+        if info["title"]:
+            kind = "movie" if info["type"] == "movie" else "tv"
+            try:
+                top, _cands, score = _tmdb_pick(info["title"], kind, token, language, info["year"], {},
+                                                prefer_ja=(info["type"] == "anime"))
+                if top:
+                    row["tmdb"] = {
+                        "id": top.get("id"),
+                        "title": top.get("title") or top.get("name") or "",
+                        "year": str(top.get("release_date") or top.get("first_air_date") or "")[:4],
+                        "score": round(score, 2)}
+                    row["verdict"] = "ok" if score >= 0.56 else "low"
+                else:
+                    row["verdict"] = "tmdb_miss"
+            except Exception as exc:
+                row["error"] = "TMDB 校验失败：" + (str(exc)[:60] if isinstance(exc, ValueError) else type(exc).__name__)
+        return row
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return list(pool.map(one, samples))
+
+
 def build_tmdb_proposals(params):
     token = str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip()
     language = str(params.get("language") or "zh-CN").strip()
@@ -7373,16 +7428,16 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = dict(_load_ai_config())
                 if not (cfg.get("base_url") and cfg.get("api_key") and cfg.get("model")):
                     return self._send_error("请先填写并保存接口地址、密钥和模型")
-                sample = str(params.get("sample") or "").strip()[:200] or \
-                    "[字幕组] 进击的巨人 最终季 - 76 [1080p][简繁内封]"
-                try:
-                    raw_reply = _ai_chat(cfg, _ai_input_text(sample, ""), timeout=60)
-                    info = _ai_parse_reply(raw_reply)
-                except ValueError as exc:
-                    return self._send_error(str(exc)[:180])
-                if not info:
-                    return self._send_error("模型回复不是有效 JSON：" + (raw_reply.strip().replace("\n", " ")[:80] or "（空回复）"))
-                self._send(json.dumps({"state": 1, "sample": sample, "result": info},
+                samples = params.get("samples")
+                if not isinstance(samples, list) or not samples:
+                    samples = AI_TEST_SAMPLES
+                samples = [str(x).strip()[:200] for x in samples if str(x).strip()][:12]
+                token = str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip()
+                language = str(params.get("language") or "zh-CN").strip() or "zh-CN"
+                results = _ai_run_test(cfg, samples, token, language)
+                ok = sum(1 for r in results if r.get("verdict") == "ok")
+                self._send(json.dumps({"state": 1, "results": results, "total": len(results),
+                                       "ok": ok, "model": cfg.get("model")},
                                       ensure_ascii=False).encode("utf-8"))
             elif path == "/api115/media_hook/refresh":
                 # 手动/外部触发：paths 为空时用最近一次整理的目标目录

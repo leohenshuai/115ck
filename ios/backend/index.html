@@ -1657,7 +1657,10 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
       <input type="number" id="aiMinConf" min="0.3" max="0.95" step="0.05" value="0.7">
       <div class="tmdb-filter-note">只把文件名和所在目录最后两级名称发给模型，不发送 CK、完整路径或 TMDB 凭据；同一文件名的结果缓存 30 天，每轮最多调用 200 次，连续失败 3 次本轮自动停用。AI 识别出的条目会带「AI」标记，置信度不足的仍进入待确认。密钥只保存在本机后端。</div>
       <div class="settings-actions"><button class="btn-primary" id="aiSaveBtn" type="button">保存设置</button><button class="btn-ghost" id="aiTestBtn" type="button">测试识别</button></div>
+      <div class="form-label">自定义测试文件名（可选，每行一个；留空用内置 8 条乱命名样例）</div>
+      <textarea id="aiTestSamples" rows="3" style="width:100%;box-sizing:border-box" placeholder="把你库里识别不出来的文件名粘贴到这里"></textarea>
       <div class="tmdb-summary" id="aiStatus">尚未测试</div>
+      <div id="aiTestResult"></div>
     </div>
   </details>
   <details class="tmdb-config">
@@ -2629,6 +2632,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     if (/\/(status|cancel)$/.test(path)) return 20000;
     // 媒体库刷新后端内部最多重试约 5 分钟，前端要略长于它，否则会提前报超时。
     if (path === "/api115/media_hook/refresh") return 330000;
+    if (path === "/api115/ai/test") return 240000;
     if (/^\/api115\/(tmdb\/(preview|rename|organize|search|undo)|dup\/|share\/|failures\/retry|lixian\/(add|clear))/.test(path)) return 300000;
     return 45000;
   }
@@ -5987,15 +5991,33 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     });
   }
   function testAi() {
-    $("aiStatus").textContent = "正在测试...";
+    $("aiStatus").textContent = "正在测试（逐条调用 AI 并回 TMDB 校验，约需十几秒）...";
+    $("aiTestResult").textContent = "";
+    var samples = $("aiTestSamples").value.split("\n").map(function (x) { return x.trim(); }).filter(Boolean);
     return saveAiConfig(true).then(function () {
-      return post("/api115/ai/test", {});
+      return post("/api115/ai/test", { samples: samples, tmdb_token: tmdbTokenValue() });
     }).then(function (res) {
       if (!res || !res.state) throw new Error((res && res.message) || "测试失败");
-      var r = res.result || {};
-      $("aiStatus").textContent = "测试成功：" + (r.title || "（空）") + (r.year ? " (" + r.year + ")" : "") +
-        (r.episode != null ? " S" + (r.season == null ? "?" : r.season) + "E" + r.episode : "") +
-        " / " + r.type + " / 置信度 " + r.confidence;
+      var names = { ok: "✅ 可用", low: "⚠️ 匹配度低", tmdb_miss: "❌ TMDB 无结果", ai_only: "⚠️ 未校验",
+                    no_title: "❌ AI 未识别", fail: "❌ 失败" };
+      var total = 0;
+      res.results.forEach(function (r) { total += r.ms || 0; });
+      $("aiStatus").textContent = "模型 " + res.model + "：" + res.ok + "/" + res.total + " 条识别并通过 TMDB 校验，平均 " +
+        Math.round(total / Math.max(res.total, 1)) + " 毫秒/条" +
+        (res.ok === res.total ? "。结论：可用" : (res.ok * 2 >= res.total ? "。结论：基本可用" : "。结论：效果差，建议换模型"));
+      var box = $("aiTestResult"); box.textContent = "";
+      res.results.forEach(function (r) {
+        var d = document.createElement("div"); d.className = "tmdb-filter-note"; d.style.margin = "6px 0";
+        var ai = r.ai || {}, tm = r.tmdb || {};
+        var lines = [(names[r.verdict] || r.verdict) + "  " + r.ms + "ms", "文件名：" + r.sample];
+        if (r.ai) lines.push("AI：" + (ai.title || "（空）") + (ai.year ? " (" + ai.year + ")" : "") + " / " + ai.type +
+          (ai.episode != null ? " / S" + (ai.season == null ? "?" : ai.season) + "E" + ai.episode : "") + " / 自评 " + ai.confidence);
+        if (r.tmdb) lines.push("TMDB：" + tm.title + " (" + tm.year + ") id " + tm.id + " / 匹配度 " + tm.score);
+        if (r.error) lines.push("原因：" + r.error);
+        if (r.verdict === "fail" && r.raw) lines.push("模型原文：" + r.raw);
+        lines.forEach(function (l) { var p = document.createElement("div"); p.textContent = l; d.appendChild(p); });
+        box.appendChild(d);
+      });
     }).catch(function (e) {
       $("aiStatus").textContent = "测试失败：" + e.message;
     });
