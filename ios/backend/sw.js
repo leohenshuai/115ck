@@ -1,7 +1,7 @@
 /* 115CK PWA Service Worker
    只缓存界面外壳（HTML/图标/manifest），离线也能打开界面；
    /api115/ 是动态代理接口，绝不缓存，永远走网络。 */
-var CACHE = "115ck-shell-v108";
+var CACHE = "115ck-shell-v109";
 var SHELL = [
   "./index.html",
   "./manifest.webmanifest",
@@ -36,18 +36,18 @@ self.addEventListener("fetch", function (e) {
 
   // 页面导航始终优先联网。服务器有新版时立即返回新版并更新离线缓存；
   // 断网时才使用旧缓存，避免 iOS/PWA 长期停留在旧版。
-  if (e.request.mode === "navigate") {
+  if (e.request.mode === "navigate" || /\/(js|css)\/[^/]+$/.test(url.pathname)) {
     e.respondWith(
       fetch(e.request, { cache: "no-store" }).then(function (res) {
         if (res.ok && url.origin === location.origin) {
           var copy = res.clone();
           e.waitUntil(caches.open(CACHE).then(function (c) {
-            return c.put("./index.html", copy);
+            return c.put(e.request.mode === "navigate" ? "./index.html" : e.request, copy);
           }));
         }
         return res;
       }).catch(function () {
-        return caches.match("./index.html");
+        return caches.match(e.request.mode === "navigate" ? "./index.html" : e.request);
       })
     );
     return;

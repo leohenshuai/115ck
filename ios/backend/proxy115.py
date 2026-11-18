@@ -70,6 +70,8 @@ ALLOWED_ORIGINS = _build_allowed_origins(PORT)
 STATIC_WHITELIST = frozenset({
     "index.html", "sw.js", "manifest.webmanifest",
     "icon-192.png", "icon-512.png", "apple-touch-icon.png"})
+# 拆分后的前端脚本/样式：只允许 js/NN-name.js 与 css/NN-name.css 这种扁平命名
+STATIC_ASSET_RE = re.compile(r"(?:js/[0-9]{2}-[a-z0-9-]+\.js|css/[0-9]{2}-[a-z0-9-]+\.css)")
 
 
 def _host_allowed(host_header):
@@ -262,6 +264,23 @@ def _record_diagnostic(level, area, message, context=None):
         DIAGNOSTIC_EVENTS.append(event)
         _persist_diagnostic(event)
     return event
+
+
+
+_SWALLOW_LAST = {}
+
+
+def _swallow(area, exc):
+    """替代静默 except: pass —— 记一条诊断（同一位置 5 分钟最多一条），绝不再抛。"""
+    try:
+        now = time.time()
+        if now - _SWALLOW_LAST.get(area, 0) < 300:
+            return
+        _SWALLOW_LAST[area] = now
+        _record_diagnostic("warn", "swallowed:" + str(area),
+                           "%s: %s" % (type(exc).__name__, str(exc)[:300]))
+    except Exception:
+        pass
 
 
 def _organizer_db():
@@ -1553,8 +1572,8 @@ def _migrate_notices_v58():
             db.execute("UPDATE notices SET status='cancelled',updated_at=? WHERE status='digest'",
                        (time.time(),))
             db.commit()
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("_migrate_notices_v58:0", _e)
 
 
 def _migrate_notices_v84():
@@ -1565,8 +1584,8 @@ def _migrate_notices_v84():
                 WHERE status IN ('pending','retrying') AND stage IN ('start','progress')
                   AND created_at<?""", (time.time(), time.time() - 300))
             db.commit()
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("_migrate_notices_v84:1", _e)
 
 
 def _masked_notify_config():
@@ -1777,6 +1796,8 @@ def _notification_service_worker():
     """处理持久队列、报表和本机可检测的定时任务健康异常。"""
     last_daily = _meta_get("last_daily_report")
     last_health_key = ""
+    last_ck_check = 0.0
+    last_ck_valid = True
     while not SERVER_STOPPING.is_set() and not NOTIFY_STOP.is_set():
         try:
             process_notification_queue()
@@ -1822,8 +1843,20 @@ def _notification_service_worker():
                     last_health_key = health_key
                     queue_notification(config, "智能托管健康异常", health_text,
                                        "error", "health", "")
-        except Exception:
-            pass
+                if enabled and now - last_ck_check > 6 * 3600:
+                    last_ck_check = now
+                    with AUTO_LOCK:
+                        auto_ck = str((AUTO_JOB.get("config") or {}).get("cookie") or "")
+                    if auto_ck:
+                        valid = check_cookie(auto_ck).get("valid")
+                        if not valid and last_ck_valid:
+                            _record_diagnostic("error", "ck-expired", "智能托管使用的 CK 已失效")
+                            queue_notification(config, "115 CK 已失效",
+                                               "智能托管使用的 CK 已失效，定时整理会失败。请打开 115 工具箱重新扫码并更新托管 CK。",
+                                               "error", "health", "")
+                        last_ck_valid = bool(valid)
+        except Exception as _e:
+            _swallow("_notification_service_worker:2", _e)
         NOTIFY_WAKE.wait(15)
         NOTIFY_WAKE.clear()
 
@@ -1983,8 +2016,8 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
                         new_req.headers.pop(name.lower(), None)
                         new_req.unredirected_hdrs.pop(name, None)
                         new_req.unredirected_hdrs.pop(name.capitalize(), None)
-            except Exception:
-                pass
+            except Exception as _e:
+                _swallow("redirect_request:3", _e)
         return new_req
 
 
@@ -2483,15 +2516,15 @@ def _verify_title_against_tmdb(query, detail, kind, token):
         alt = _tmdb_get("%s/%s/alternative_titles" % (kind, detail.get("id")), token, {}, timeout=8)
         rows = alt.get("titles") if kind == "movie" else alt.get("results")
         names += [str((r or {}).get("title") or "") for r in (rows or [])]
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("_verify_title_against_tmdb:4", _e)
     try:
         tr = _tmdb_get("%s/%s/translations" % (kind, detail.get("id")), token, {}, timeout=8)
         for t in (tr.get("translations") or []):
             d = (t or {}).get("data") or {}
             names += [str(d.get("name") or ""), str(d.get("title") or "")]
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("_verify_title_against_tmdb:5", _e)
     for name in names:
         if name:
             r = _title_sim(query, name)
@@ -2600,8 +2633,8 @@ def _tmdb_keywords(kind, tmdb_id, token, cache=None):
                 names.add(str(row.get("name") or "").strip().lower())
                 if row.get("id") is not None:
                     ids.add(int(row["id"]))
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("_tmdb_keywords:6", _e)
     out = (names, ids)
     if cache is not None:
         cache[key] = out
@@ -2921,8 +2954,8 @@ def _ai_identify(original, path, cfg, budget):
             cached = json.loads(row["payload"])
             if isinstance(cached, dict):
                 return cached
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("_ai_identify:7", _e)
     if budget is not None:
         if budget.get("left", 0) <= 0 or budget.get("failed", 0) >= 3:
             return None
@@ -2944,8 +2977,8 @@ def _ai_identify(original, path, cfg, budget):
             db.execute("INSERT OR REPLACE INTO tmdb_cache(cache_key,payload,expires_at,updated_at) VALUES (?,?,?,?)",
                        (key, _stable_json(info), time.time() + AI_CACHE_TTL, time.time()))
             db.commit()
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("_ai_identify:8", _e)
     return info
 
 
@@ -3729,8 +3762,8 @@ def _run_115_mutation(stage, action, verify=None, retries=2):
                     if verify():
                         _record_diagnostic("info", "115-network", "%s响应中断，但复核确认操作已完成" % stage)
                         return {"state": 1, "verified_after_error": True}
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _swallow("_run_115_mutation:9", _e)
             if attempt >= retries:
                 raise ValueError("%s失败：SSL连接连续中断%d次（%s）" %
                                  (stage, attempt + 1, str(exc)[:140]))
@@ -4422,8 +4455,8 @@ def _dir_size_watcher():
             # 待整理目录列表变化（增删）时，清掉不再监听的目录留下的旧状态。
             try:
                 _dir_watch_prune(source_cids)
-            except Exception:
-                pass
+            except Exception as _e:
+                _swallow("_dir_size_watcher:10", _e)
             last_pruned_cids = list(source_cids)
         if cookie and source_cids:
             for cid in source_cids:
@@ -5040,8 +5073,8 @@ def _invalidate_folder_cache(cid):
         with ORGANIZER_LOCK, _organizer_db() as db:
             db.execute("DELETE FROM folder_cache WHERE cid=?", (str(cid),))
             db.commit()
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("_invalidate_folder_cache:11", _e)
 
 
 def _ensure_115_folder(cookie, parent_cid, name, fuzzy=False):
@@ -5441,6 +5474,23 @@ def _undo_batch_close(batch_id, deleted_dirs=None, created_dirs=None):
     return ""
 
 
+
+def list_undo_batches(limit=20):
+    """撤销历史（最新在前）：每批给出时间、文件数与前 30 条改名明细，供前端撤销前预览。"""
+    with UNDO_LOCK:
+        batches = _read_undo_log()
+    out = []
+    for b in reversed(batches[-max(1, min(int(limit or 20), 50)):]):
+        items = b.get("items") or []
+        out.append({"batch_id": str(b.get("batch_id") or ""), "time": b.get("time"),
+                    "count": len(items),
+                    "created_dirs": len(b.get("created_dirs") or []),
+                    "items": [{"original": str((it or {}).get("original") or "")[:200],
+                               "new_name": str((it or {}).get("new_name") or "")[:200]}
+                              for it in items[:30]]})
+    return {"state": 1, "batches": out}
+
+
 def undo_tmdb_batch(cookie, batch_id=""):
     """撤销一批整理：逐项移回来源目录并改回原名；失败项跳过并汇总。"""
     with UNDO_LOCK:
@@ -5610,8 +5660,8 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
         if progress_cb:
             try:
                 progress_cb("locate", idx, len(items))
-            except Exception:
-                pass
+            except Exception as _e:
+                _swallow("locate_cached:12", _e)
         if cancel_check and cancel_check():
             results[idx] = {"fid": fid, "state": 0, "message": "已取消，未执行", "cancelled": True}
             continue
@@ -5761,8 +5811,8 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
                 if progress_cb:
                     try:
                         progress_cb("execute", _done_now, len(future_map))
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _swallow("execute_plan:13", _e)
                 # 每完成一个就检查一次是否被取消；一旦发现，把还没真正开始
                 # 执行的任务尽量撤掉（未提交给线程的会直接取消成功），已经在
                 # 跑的那一两个请求让它自然跑完，不强行中断网络请求本身。
@@ -6449,94 +6499,67 @@ def _job_watchdog():
 # 结构：rand_key(16B) 嵌入密文头部 → 明文 XOR 混淆 → 字节反转 → XOR G_key_l
 #       → 分块 117 字节 → PKCS#1 v1.5 type2 填充 → RSA 公钥加密为 128 字节块
 #       → 整体 base64。
-_LX_G_KTS = bytes((
-    0xf0, 0xe5, 0x69, 0xae, 0xbf, 0xdc, 0xbf, 0x8a, 0x1a, 0x45, 0xe8, 0xbe, 0x7d, 0xa6, 0x73, 0xb8,
-    0xde, 0x8f, 0xe7, 0xc4, 0x45, 0xda, 0x86, 0xc4, 0x9b, 0x64, 0x8b, 0x14, 0x6a, 0xb4, 0xf1, 0xaa,
-    0x38, 0x01, 0x35, 0x9e, 0x26, 0x69, 0x2c, 0x86, 0x00, 0x6b, 0x4f, 0xa5, 0x36, 0x34, 0x62, 0xa6,
-    0x2a, 0x96, 0x68, 0x18, 0xf2, 0x4a, 0xfd, 0xbd, 0x6b, 0x97, 0x8f, 0x4d, 0x8f, 0x89, 0x13, 0xb7,
-    0x6c, 0x8e, 0x93, 0xed, 0x0e, 0x0d, 0x48, 0x3e, 0xd7, 0x2f, 0x88, 0xd8, 0xfe, 0xfe, 0x7e, 0x86,
-    0x50, 0x95, 0x4f, 0xd1, 0xeb, 0x83, 0x26, 0x34, 0xdb, 0x66, 0x7b, 0x9c, 0x7e, 0x9d, 0x7a, 0x81,
-    0x32, 0xea, 0xb6, 0x33, 0xde, 0x3a, 0xa9, 0x59, 0x34, 0x66, 0x3b, 0xaa, 0xba, 0x81, 0x60, 0x48,
-    0xb9, 0xd5, 0x81, 0x9c, 0xf8, 0x6c, 0x84, 0x77, 0xff, 0x54, 0x78, 0x26, 0x5f, 0xbe, 0xe8, 0x1e,
-    0x36, 0x9f, 0x34, 0x80, 0x5c, 0x45, 0x2c, 0x9b, 0x76, 0xd5, 0x1b, 0x8f, 0xcc, 0xc3, 0xb8, 0xf5,
-))
-_LX_G_KEY_L = b"x\x06\xadL3\x86]\x18L\x01?F"
-_LX_RSA_KEY = b"\x8d\xa5\xa5\x8d"  # 默认 rand_key（16 零字节）对应的固定 XOR 密钥
-_LX_RSA_N = 0x8686980c0f5a24c4b9d43020cd2c22703ff3f450756529058b1cf88f09b8602136477198a6e2683149659bd122c33592fdb5ad47944ad1ea4d36c6b172aad6338c3bb6ac6227502d010993ac967d1aef00f0c8e038de2e4d3bc2ec368af2e9f10a6f1eda4f7262f136420c07c331b871bf139f74f3010e3c4fe57df3afb71683
-_LX_RSA_E = 0x10001
-# 离线 SSP 接口使用安卓客户端 UA；查询/删除接口沿用桌面浏览器 WEB_UA
-LIXIAN_UA = {"User-Agent": "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_android/36.2.28"}
-LIXIAN_APP_VER = "36.2.28"
-
-
-def _lx_xor(src, key):
-    """p115cipher 的 xor()：首段 len(src)&3 字节对齐后，key 按整块循环逐字节异或"""
-    out = bytearray()
-    i = len(src) & 3
-    for a in range(i):
-        out.append(src[a] ^ key[a])
-    klen = len(key)
-    for j in range(i, len(src)):
-        out.append(src[j] ^ key[(j - i) % klen])
-    return bytes(out)
-
-
-def _lx_gen_key(rand_key, sk_len=4):
-    """由 16 字节 rand_key 派生 XOR 混淆密钥（rsa_gen_key）"""
-    xor_key = bytearray(sk_len)
-    length = sk_len * (sk_len - 1)
-    index = 0
-    for i in range(sk_len):
-        x = (rand_key[i] + _LX_G_KTS[index]) & 0xFF
-        xor_key[i] = _LX_G_KTS[length] ^ x
-        length -= sk_len
-        index += sk_len
-    return bytes(xor_key)
-
-
-def _lx_rsa_encrypt_blocks(data):
-    """明文分块 117 字节，PKCS#1 v1.5 type2 填充后公钥加密为 128 字节块"""
-    out = bytearray()
-    for off in range(0, len(data), 117):
-        chunk = data[off:off + 117]
-        m = int.from_bytes(b"\x00" + b"\x02" * (126 - len(chunk)) + b"\x00" + chunk, "big")
-        out += pow(m, _LX_RSA_E, _LX_RSA_N).to_bytes(128, "big")
-    return bytes(out)
-
-
-def _lx_rsa_decrypt_blocks(cipher):
-    """128 字节密文块用同一公钥做模幂还原（115 用私钥加密响应，公钥即可解）"""
-    out = bytearray()
-    for off in range(0, len(cipher), 128):
-        p = pow(int.from_bytes(cipher[off:off + 128], "big"), _LX_RSA_E, _LX_RSA_N)
-        b = p.to_bytes((p.bit_length() + 7) >> 3, "big")
-        out += b[b.index(0) + 1:]
-    return bytes(out)
-
-
-def lixian_encrypt(plain):
-    """明文 bytes → base64 密文 bytes（每次随机 rand_key）"""
-    rand_key = os.urandom(16)
-    key = _lx_gen_key(rand_key)
-    tmp = _lx_xor(plain, key)[::-1]
-    xor_data = rand_key + _lx_xor(tmp, _LX_G_KEY_L)
-    return base64.b64encode(_lx_rsa_encrypt_blocks(xor_data))
-
-
-def lixian_decrypt(cipher_b64):
-    """base64 密文 bytes/str → 明文 bytes"""
-    # 与 p115cipher.rsa_decrypt 默认路径一致：key_l 由报文内嵌 randkey 派生（12 字节），
-    # 最终 XOR 用固定 RSA_KEY（对应默认 16 零字节 rand_key 的特例）
-    data = _lx_rsa_decrypt_blocks(base64.b64decode(cipher_b64))
-    key_l = _lx_gen_key(data[:16], 12)
-    tmp = _lx_xor(data[16:], key_l)[::-1]
-    return _lx_xor(tmp, _LX_RSA_KEY)
+from p115_lixian_crypto import (  # noqa: E402  拆分模块，见 p115_lixian_crypto.py
+    _LX_RSA_KEY, LIXIAN_UA, LIXIAN_APP_VER, _lx_xor, _lx_gen_key,
+    _lx_rsa_encrypt_blocks, _lx_rsa_decrypt_blocks, lixian_encrypt, lixian_decrypt)
 
 
 def lixian_uid_from_cookie(cookie):
     """从 cookie 中解析 UID 数字（格式 UID=12345_xxx → 12345）"""
     m = re.search(r"(?:^|;\s*)UID=(\d+)", cookie or "")
     return m.group(1) if m else ""
+
+
+
+def api_health_probe(cookie):
+    """接口体检：只调用只读接口，逐项报告 115 侧接口是否仍按预期返回。
+    任何一项失败都不影响其它项；绝不调用会改动数据的接口。"""
+    probes = [
+        ("扫码取 token", "https://qrcodeapi.115.com/api/1.0/web/1.0/token/", None, False),
+        ("用户信息", "https://webapi.115.com/user/info", None, True),
+        ("导航(兜底校验)", "https://my.115.com/?ct=ajax&ac=nav", None, True),
+        ("文件列表", FILES_API_URL + "?" + urlencode({"cid": 0, "limit": 1, "offset": 0,
+                                                     "show_dir": 1, "aid": 1}), None, True),
+        ("目录信息", "https://webapi.115.com/category/get?" + urlencode({"cid": 0, "aid": 1}), None, True),
+        ("登录设备", "https://passportapi.115.com/app/1.0/web/1.0/login_log/login_devices", None, True),
+        ("离线任务列表", "https://lixian.115.com/lixian/?ct=lixian&ac=task_lists&page=1", b"", True),
+    ]
+    results = []
+    for label, url, data, need_ck in probes:
+        item = {"name": label, "ok": False, "ms": 0, "detail": ""}
+        if need_ck and not cookie:
+            item["detail"] = "未提供 CK，跳过"
+            item["skipped"] = True
+            results.append(item)
+            continue
+        t0 = time.time()
+        try:
+            body, _ = fetch(url, data, timeout=12, cookie=cookie if need_ck else None,
+                            extra_headers=WEB_UA)
+            item["ms"] = int((time.time() - t0) * 1000)
+            try:
+                js = json.loads(body.decode("utf-8", "replace"))
+            except ValueError:
+                item["detail"] = "返回不是 JSON（接口可能已改版）"
+                results.append(item)
+                continue
+            st = js.get("state") if isinstance(js, dict) else None
+            if st in (True, 1, "1") or (isinstance(js, dict) and js.get("errno") == 0 and "state" not in js):
+                item["ok"] = True
+                item["detail"] = "正常"
+            else:
+                msg = ""
+                if isinstance(js, dict):
+                    msg = js.get("error") or js.get("message") or js.get("msg") or js.get("errno") or ""
+                item["detail"] = "state=%r %s" % (st, str(msg)[:120])
+        except Exception as e:
+            item["ms"] = int((time.time() - t0) * 1000)
+            item["detail"] = "%s: %s" % (type(e).__name__, str(e)[:160])
+        results.append(item)
+    bad = [r["name"] for r in results if not r["ok"] and not r.get("skipped")]
+    if bad:
+        _record_diagnostic("warn", "api-health", "接口体检异常：" + "、".join(bad))
+    return {"state": 1, "items": results, "bad": bad, "time": time.time()}
 
 
 def check_cookie(cookie):
@@ -6552,8 +6575,8 @@ def check_cookie(cookie):
             info = data["data"]
             name = info.get("user_name") or info.get("user_pun") or ""
             return {"state": 1, "valid": True, "name": name}
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("check_cookie:14", _e)
     # 兜底：再试 my.115.com nav 接口（取不到用户名，只判断有效性）
     try:
         body, _ = fetch("https://my.115.com/?ct=ajax&ac=nav", cookie=cookie,
@@ -6561,8 +6584,8 @@ def check_cookie(cookie):
         data = json.loads(body.decode("utf-8", "replace"))
         if data.get("state"):
             return {"state": 1, "valid": True, "name": name}
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow("check_cookie:15", _e)
     return {"state": 1, "valid": False, "name": ""}
 
 
@@ -6797,7 +6820,7 @@ class Handler(BaseHTTPRequestHandler):
                         "/api115/failures/retry", "/api115/failures/clear",
                         "/api115/failures/retry-group", "/api115/failures/reconcile",
                         "/api115/media_hook/config", "/api115/media_hook/refresh",
-                        "/api115/ai/config", "/api115/ai/test",
+                        "/api115/ai/config", "/api115/ai/test", "/api115/health/probe", "/api115/tmdb/undo/list",
                         "/api115/tmdb/scan/start", "/api115/tmdb/scan/status",
                         "/api115/tmdb/scan/cancel",
                         "/api115/tmdb/preview", "/api115/tmdb/preview/start",
@@ -6853,6 +6876,9 @@ class Handler(BaseHTTPRequestHandler):
                 url = f"https://passportapi.115.com/app/1.0/{app}/1.0/login/qrcode/"
                 body, _ = fetch(url, urlencode({"app": app, "account": uid}).encode("utf-8"))
                 self._send(body)
+            elif path == "/api115/health/probe":
+                self._send(json.dumps(api_health_probe(params.get("cookie", "")),
+                                      ensure_ascii=False).encode("utf-8"))
             elif path == "/api115/devices":
                 # 查询已登录设备，cookie 由前端传入（passportapi 域名，GET 带 Cookie 头）
                 cookie = params.get("cookie", "")
@@ -6893,8 +6919,8 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         resp["data"] = json.loads(
                             lixian_decrypt(resp["data"]).decode("utf-8", "replace"))
-                    except Exception:
-                        pass  # 还原失败则原样返回，由前端容错展示
+                    except Exception as _e:
+                        _swallow("_do_post_inner:16", _e)  # 还原失败则原样返回，由前端容错展示
                 self._send(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
             elif path == "/api115/lixian/list":
                 # 离线任务列表（固定 ct/ac 白名单转发，仅 page 可控）
@@ -7473,6 +7499,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send_error("没有需要刷新的目录")
                 result = trigger_media_refresh([str(x) for x in paths[:50]], hook_cfg)
                 self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            elif path == "/api115/tmdb/undo/list":
+                self._send(json.dumps(list_undo_batches(params.get("limit") or 20),
+                                      ensure_ascii=False).encode("utf-8"))
             elif path == "/api115/tmdb/undo":
                 # 撤销整理：undo_log.json 只含操作明细，不含 cookie；默认撤销最近一批。
                 cookie = str(params.get("cookie") or "")
@@ -7644,7 +7673,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", ""):
             path = "/index.html"
         # 白名单：配置、数据库、撤销记录等都在同一目录，绝不能被 GET 读走。
-        if path.lstrip("/") not in STATIC_WHITELIST:
+        if (path.lstrip("/") not in STATIC_WHITELIST and
+                not STATIC_ASSET_RE.fullmatch(path.lstrip("/"))):
             self._send(b"404 Not Found", "text/plain; charset=utf-8", 404)
             return
         fpath = os.path.realpath(os.path.join(BASE_DIR, path.lstrip("/")))
