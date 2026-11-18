@@ -39,7 +39,7 @@ from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_ope
 from urllib.error import HTTPError, URLError
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8090
-PROXY_VERSION = 108
+PROXY_VERSION = 109
 SERVER_STARTED_AT = time.time()
 SERVER_STOPPING = threading.Event()
 # Pyto 会包装 threading.Thread 并向 iOS 运行器注册。ThreadingHTTPServer 每个请求

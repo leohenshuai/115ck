@@ -53,6 +53,8 @@ jobs:
           # --- end dylib
           echo "frameworks: $(ls -d "$APP"/Frameworks/*.framework | wc -l)  fwork: $(find "$PYL/lib-dynload" -name '*.fwork' | wc -l)  leftover .so: $(find "$APP/python" -name '*.so' | wc -l)"
           cp -R ios/backend "$APP/backend"
+          python3 "$APP/backend/tools/inline.py" "$APP/backend"
+          rm -rf "$APP/backend/tools"
           cp ios/Info.plist "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.${{ github.run_number }}" "$APP/Info.plist"
