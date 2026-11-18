@@ -512,6 +512,8 @@ static NSData *CKWav(const CKSeg *s, int n) {
                 [self.timer invalidate];
                 CKLog([NSString stringWithFormat:@"probe: 115CK backend v%@ ready", mark]);
                 self.tip.hidden = YES;
+                self.retry.hidden = YES;
+                self.logBtn.hidden = YES;
                 self.web.hidden = NO;
                 [self.web loadRequest:[self homeReq]];
             } else if (r && !self.foreign) {
@@ -559,7 +561,8 @@ static NSData *CKWav(const CKSeg *s, int n) {
     [self onLoadError:error];
 }
 - (void)onLoadError:(NSError *)error {
-    if (error.code == NSURLErrorCancelled) return;
+    /* 探测进行中（含因非 115CK 响应被取消的那次导航，WebKit 报 102）由探测负责加载，这里不抢着重载 */
+    if (error.code == NSURLErrorCancelled || self.timer.valid) return;
     CKLog([NSString stringWithFormat:@"web: load failed %ld %@", (long)error.code, error.localizedDescription]);
     [self.watchdog invalidate];
     self.reloads++;
@@ -569,7 +572,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
     });
 }
 - (void)onWatchdog {
-    if (self.loaded) return;
+    if (self.loaded || self.timer.valid) return;
     CKLog(@"web: not loaded after 15s -> reload");
     self.reloads++;
     if (self.reloads > 3) { [self showStuck:@"页面长时间没有显示"]; return; }
