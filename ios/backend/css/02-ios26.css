@@ -35,8 +35,8 @@ button,.tab-btn{ touch-action:manipulation; }
   width:min(calc(100% - 24px),616px); max-width:none; margin:0; padding:6px; gap:4px; z-index:60;
   overflow-x:auto; -webkit-overflow-scrolling:touch;
   border-radius:34px; border:1px solid rgba(255,255,255,.16);
-  background:linear-gradient(180deg,rgba(255,255,255,.14),rgba(255,255,255,.06)), rgba(22,28,42,.92);
-
+  background:linear-gradient(180deg,rgba(255,255,255,.14),rgba(255,255,255,.06)), rgba(22,28,42,.5);
+  -webkit-backdrop-filter:blur(30px) saturate(190%); backdrop-filter:blur(30px) saturate(190%);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.28), inset 0 -1px 0 rgba(255,255,255,.05), 0 20px 44px rgba(0,0,0,.5), 0 2px 6px rgba(0,0,0,.3);
   transform:translateX(-50%); transition:transform .45s var(--g-spring), opacity .25s ease; }
 .tab-btn{ flex:1 0 auto; min-width:0; min-height:46px; padding:0 9px; border-radius:28px;
@@ -78,7 +78,7 @@ select:focus, input[type="text"]:focus, input[type="password"]:focus, input[type
 /* 提示条与弹窗遮罩 */
 .toast{ bottom:calc(98px + env(safe-area-inset-bottom)); border-radius:999px; font-weight:600;
   box-shadow:0 10px 30px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.25); }
-#dupDirMask, #shDirMask, #tmdbDirMask, #tmdbFixMask{ }
+#dupDirMask, #shDirMask, #tmdbDirMask, #tmdbFixMask{ -webkit-backdrop-filter:blur(16px) saturate(140%); backdrop-filter:blur(16px) saturate(140%); }
 
 /* 入场动画 */
 @keyframes g-rise{ from{ opacity:0; transform:translateY(14px) scale(.985); } to{ opacity:1; transform:translateY(0) scale(1); } }
@@ -150,7 +150,7 @@ details[open] > :not(summary){ animation:g-rise .4s var(--g-ease) backwards; }
 .lix-bar > div{ position:relative; overflow:hidden; border-radius:999px; background:linear-gradient(90deg,#4f9bff,#8cc8ff);
   transition:width .45s var(--g-ease), background .3s ease; }
 .lix-bar > div::after{ content:""; position:absolute; top:0; bottom:0; left:0; width:100%;
-  background:linear-gradient(90deg,transparent,rgba(255,255,255,.5),transparent); translate:-100% 0; animation:none; }
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.5),transparent); translate:-100% 0; animation:g-shine 1.5s linear infinite; }
 @keyframes g-shine{ to{ translate:100% 0; } }
 .lix-bar.done > div::after,.lix-bar.fail > div::after,.lix-bar > div.done::after,.lix-bar > div.fail::after{ display:none; }
 .lix-bar > div.done{ background:linear-gradient(90deg,#34c759,#6fe38d); }
@@ -159,8 +159,8 @@ details[open] > :not(summary){ animation:g-rise .4s var(--g-ease) backwards; }
 /* 弹窗:玻璃卡片 + 弹出动画 */
 @keyframes g-pop{ from{ opacity:0; transform:translateY(18px) scale(.92); } to{ opacity:1; transform:none; } }
 .lix-cfm,.dup-dir-modal,#lockOverlay .card{ animation:g-pop .45s var(--g-spring) backwards; border-radius:28px; border:1px solid var(--g-hi);
-  background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.05)),rgba(24,30,44,.96);
-
+  background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.05)),rgba(24,30,44,.82);
+  -webkit-backdrop-filter:blur(26px) saturate(170%); backdrop-filter:blur(26px) saturate(170%);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.3), 0 30px 70px rgba(0,0,0,.55); }
 
 /* 提示条 */
@@ -242,9 +242,9 @@ html[data-tab="scan"] .tm-hero-t{ display:none; }
 /* 导航条修正:卡片不再裁剪(sticky 才能生效),导航条改为透明玻璃 */
 #tabTmdb > .card{ overflow:visible; }
 .tm-nav{ top:calc(env(safe-area-inset-top) + 8px); margin:6px 0 12px; padding:7px 8px; border-radius:999px;
-  background:linear-gradient(180deg,rgba(255,255,255,.13),rgba(255,255,255,.06)),rgba(20,26,40,.9);
+  background:linear-gradient(180deg,rgba(255,255,255,.13),rgba(255,255,255,.06)),rgba(20,26,40,.5);
   border:1px solid rgba(255,255,255,.14);
-
+  -webkit-backdrop-filter:blur(22px) saturate(170%); backdrop-filter:blur(22px) saturate(170%);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 10px 26px rgba(0,0,0,.38); }
 .tm-chip{ background:transparent; border-color:transparent; }
 .tm-chip.on{ border-color:rgba(255,255,255,.2); }
@@ -252,7 +252,7 @@ html[data-tab="scan"] .tm-hero-t{ display:none; }
 
 /* 导航条可读性:底色加深、模糊加大,避免下层文字透出 */
 .tm-nav{ background:linear-gradient(180deg,rgba(255,255,255,.1),rgba(255,255,255,.04)),rgba(12,17,28,.9);
- }
+  -webkit-backdrop-filter:blur(34px) saturate(180%); backdrop-filter:blur(34px) saturate(180%); }
 .tm-chip{ color:rgba(235,241,252,.78); }
 
 /* 收起态:隐藏介绍段落与后端区块,只留标题行 */
@@ -309,7 +309,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
     radial-gradient(46% 34% at 22% 18%, rgba(59,130,246,.44), transparent 70%),
     radial-gradient(40% 30% at 82% 30%, rgba(168,85,247,.30), transparent 70%),
     radial-gradient(50% 36% at 50% 92%, rgba(20,184,166,.26), transparent 70%);
-  animation:none; }
+  animation:fb-drift 14s ease-in-out infinite alternate; }
 @keyframes fb-drift{ from{ transform:translate3d(-2%,-1%,0) scale(1); } to{ transform:translate3d(2%,2%,0) scale(1.08); } }
 #lockOverlay.faceui .card{ position:relative; width:100%; max-width:380px; padding:0 !important; background:none !important; border:none !important;
   box-shadow:none !important; -webkit-backdrop-filter:none !important; backdrop-filter:none !important; animation:g-rise .6s var(--g-ease) backwards; }
@@ -327,7 +327,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
   70%,100%{ box-shadow:inset 0 1px 0 rgba(255,255,255,.4), 0 18px 44px rgba(47,111,232,.42), 0 0 0 26px rgba(99,164,255,0); } }
 #faceBox .fb-ico::before{ left:28px; top:28px; right:28px; bottom:28px; background:#e4efff; }
 #faceBox .fb-ico::after{ content:""; position:absolute; left:0; right:0; top:0; height:36px;
-  background:linear-gradient(180deg,transparent,rgba(160,205,255,.55),transparent); translate:0 -40px; animation:none; }
+  background:linear-gradient(180deg,transparent,rgba(160,205,255,.55),transparent); translate:0 -40px; animation:fb-scan 2.4s ease-in-out infinite; }
 @keyframes fb-scan{ 0%{ translate:0 -40px; opacity:0; } 15%{ opacity:1; } 85%{ opacity:1; } 100%{ translate:0 120px; opacity:0; } }
 #faceBox button.btn-primary{ min-height:54px; font-size:17px; font-weight:650; margin-top:6px; }
 #faceBox #faceGo:disabled{ background:linear-gradient(180deg,rgba(120,178,255,.5),rgba(64,126,245,.42)); color:#fff; box-shadow:none; opacity:.85; }
@@ -348,7 +348,7 @@ html[data-tab]:not([data-tab="scan"]) .hero:not(.tm-open) .tm-hero-t{ top:11px; 
 #faceBox .fb-tip{ width:100%; max-width:300px; margin:0 auto; padding:9px 12px; font-size:12px; line-height:1.6; text-align:center; color:rgba(200,215,240,.62); white-space:normal; word-break:normal; overflow-wrap:break-word; line-break:strict; text-wrap:balance; border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); }
 
 #faceBox .fb-wrap::before{ content:""; position:absolute; top:0; left:0; right:0; bottom:0; border-radius:36px; pointer-events:none;
-  box-shadow:0 0 0 0 rgba(99,164,255,.5); animation:none; }
+  box-shadow:0 0 0 0 rgba(99,164,255,.5); animation:fb-ring 2.6s ease-out infinite; }
 @keyframes fb-ring{ 0%{ box-shadow:0 0 0 0 rgba(99,164,255,.5); } 70%,100%{ box-shadow:0 0 0 26px rgba(99,164,255,0); } }
 #lockOverlay.faceui .card{ overflow:visible !important; }
 

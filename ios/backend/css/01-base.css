@@ -835,6 +835,7 @@
     position:sticky; top:max(8px, env(safe-area-inset-top)); z-index:30;
     padding:5px; gap:3px; border-radius:16px; background:rgba(16,22,32,.88);
     border-color:var(--ui-border-strong); box-shadow:0 8px 28px rgba(0,0,0,.3);
+    backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px);
     scrollbar-width:none;
   }
   .tabs::-webkit-scrollbar { display:none; }
@@ -896,7 +897,7 @@
   .dup-progress { padding:9px 11px; border-radius:10px; background:rgba(59,130,246,.07); border:1px solid rgba(59,130,246,.15); }
   .dup-sel-chip, .tmdb-chip { background:rgba(59,130,246,.1); border-color:rgba(59,130,246,.24); color:#a9c8ff; }
   .lix-cfm { background:linear-gradient(180deg, #151c28, #0e141e); border-color:var(--ui-border-strong); border-radius:18px; box-shadow:0 24px 70px rgba(0,0,0,.55); }
-  #dupDirMask, #shDirMask, #tmdbDirMask, #tmdbFixMask { }
+  #dupDirMask, #shDirMask, #tmdbDirMask, #tmdbFixMask { backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
   .dup-dir-title { font-size:16px; color:#f1f5fa; }
   .dup-dir-row { min-height:48px; }
   .toast { bottom:calc(26px + env(safe-area-inset-bottom)); background:rgba(35,134,54,.94); box-shadow:0 10px 30px rgba(0,0,0,.35); }
