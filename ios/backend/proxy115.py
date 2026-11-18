@@ -6680,6 +6680,9 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             self.send_response(code)
+            # 身份标记：壳用它确认 8090 上应答的是 115CK 自己，而不是别的 App
+            # （实测 ios-mcp 也监听 8090，壳会把它的 404 当成首页加载 → 黑屏）。
+            self.send_header("X-115CK", str(PROXY_VERSION))
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             # CORS 严格白名单：仅当请求 Origin 属于本服务时回显该 Origin，

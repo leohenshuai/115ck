@@ -392,6 +392,8 @@ static NSData *CKWav(const CKSeg *s, int n) {
 @property (nonatomic) int reloads;
 @property (nonatomic) BOOL loaded;
 @property (nonatomic, strong) NSTimer *watchdog;
+@property (nonatomic) BOOL probing;
+@property (nonatomic) BOOL foreign;
 - (void)onForeground;
 @end
 
@@ -481,23 +483,47 @@ static NSData *CKWav(const CKSeg *s, int n) {
 
 - (void)probe {
     self.tries++;
-    if (PortOpen()) {
-        [self.timer invalidate];
-        self.tip.hidden = YES;
-        self.web.hidden = NO;
-        [self.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", kPort]]]];
-        return;
-    }
     if (self.tries > 66) {
         [self.timer invalidate];
+        self.probing = NO;
         self.tip.hidden = NO;
-        self.tip.text = @"后端未能在 20 秒内启动。\n可点「查看日志」，或重启 App。";
+        self.tip.text = self.foreign
+            ? @"端口 8090 被其他 App 占用（如 ios-mcp），115CK 后端无法接管。\n请先关闭占用 8090 的服务，再点「重试」。"
+            : @"后端未能在 20 秒内启动。\n可点「查看日志」，或重启 App。";
         self.retry.hidden = NO;
         self.logBtn.hidden = NO;
+        CKLog(self.foreign ? @"probe: gave up, 8090 answered by another app" : @"probe: gave up, backend not up in 20s");
+        return;
     }
+    if (self.probing || !PortOpen()) return;
+    /* 端口通 ≠ 115CK 起来了：别的 App（实测 ios-mcp）也可能监听 8090。
+       只认带 X-115CK 响应头的应答，否则继续等，不把别人的 404 当首页加载。 */
+    self.probing = YES;
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/manifest.webmanifest", kPort]]];
+    rq.HTTPMethod = @"HEAD";
+    rq.timeoutInterval = 2;
+    rq.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    [[NSURLSession.sharedSession dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSString *mark = [r isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)r valueForHTTPHeaderField:@"X-115CK"] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.probing = NO;
+            if (!self.timer.valid) return;
+            if (mark.length) {
+                [self.timer invalidate];
+                CKLog([NSString stringWithFormat:@"probe: 115CK backend v%@ ready", mark]);
+                self.tip.hidden = YES;
+                self.web.hidden = NO;
+                [self.web loadRequest:[self homeReq]];
+            } else if (r && !self.foreign) {
+                self.foreign = YES;
+                CKLog(@"probe: 8090 answered WITHOUT X-115CK (another app owns the port), waiting");
+                self.tip.text = @"正在启动 115CK 后端…\n（检测到其他 App 占用 8090，等待接管）";
+            }
+        });
+    }] resume];
 }
 
-- (void)doRetry { self.reloads = 0; self.web.hidden = YES; [self startProbe]; }
+- (void)doRetry { self.reloads = 0; self.foreign = NO; self.web.hidden = YES; self.tip.hidden = NO; [self startProbe]; }
 
 - (void)showLog {
     NSString *p = [gWork stringByAppendingPathComponent:@"embedded_boot.log"];
@@ -563,6 +589,28 @@ static NSData *CKWav(const CKSeg *s, int n) {
         CKLog(@"web: blank on foreground -> reload");
         [self.web loadRequest:[self homeReq]];
     }
+}
+
+/* 第二道保险：主页面响应不是 115CK 发的（没有 X-115CK 头）就拒绝显示，回到探测等待，
+   避免把别的 App 在 8090 上的 404 JSON 当首页显示成「黑屏」。 */
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    NSURLResponse *r = navigationResponse.response;
+    NSString *h = r.URL.host.lowercaseString;
+    BOOL local = [h isEqualToString:@"127.0.0.1"] || [h isEqualToString:@"localhost"];
+    if (navigationResponse.isForMainFrame && local && [r isKindOfClass:NSHTTPURLResponse.class]) {
+        NSString *mark = [(NSHTTPURLResponse *)r valueForHTTPHeaderField:@"X-115CK"];
+        if (!mark.length) {
+            CKLog([NSString stringWithFormat:@"web: main frame from non-115CK server (HTTP %ld) -> cancel, re-probe", (long)((NSHTTPURLResponse *)r).statusCode]);
+            decisionHandler(WKNavigationResponsePolicyCancel);
+            [self.watchdog invalidate];
+            self.web.hidden = YES;
+            self.tip.hidden = NO;
+            self.foreign = YES;
+            [self startProbe];
+            return;
+        }
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
 }
 
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures {
