@@ -4,3 +4,4 @@ __pycache__/
 notify_config.json
 auto_job_config.json
 undo_log.json
+*.tmp
