@@ -389,6 +389,10 @@ static NSData *CKWav(const CKSeg *s, int n) {
 @property (nonatomic, strong) UIButton *logBtn;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic) int tries;
+@property (nonatomic) int reloads;
+@property (nonatomic) BOOL loaded;
+@property (nonatomic, strong) NSTimer *watchdog;
+- (void)onForeground;
 @end
 
 @implementation VC
@@ -493,7 +497,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
     }
 }
 
-- (void)doRetry { [self startProbe]; }
+- (void)doRetry { self.reloads = 0; self.web.hidden = YES; [self startProbe]; }
 
 - (void)showLog {
     NSString *p = [gWork stringByAppendingPathComponent:@"embedded_boot.log"];
@@ -501,6 +505,64 @@ static NSData *CKWav(const CKSeg *s, int n) {
     UIActivityViewController *a = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:p]] applicationActivities:nil];
     a.popoverPresentationController.sourceView = self.logBtn;
     [self presentViewController:a animated:YES completion:nil];
+}
+
+/* 黑屏自愈：iOS 在后台/内存紧张时会杀掉 WebKit 页面进程，原来没处理 → 页面永远黑着。
+   进程被杀、加载失败、或 15 秒内页面没渲染完成，都记日志并自动重载。 */
+- (NSURLRequest *)homeReq {
+    return [NSURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", kPort]]];
+}
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    CKLog(@"web: content process terminated -> reload");
+    [webView loadRequest:[self homeReq]];
+}
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    self.loaded = NO;
+    [self.watchdog invalidate];
+    self.watchdog = [NSTimer scheduledTimerWithTimeInterval:15 target:self selector:@selector(onWatchdog) userInfo:nil repeats:NO];
+}
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    self.loaded = YES;
+    [self.watchdog invalidate];
+    CKLog(@"web: page loaded");
+}
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self onLoadError:error];
+}
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self onLoadError:error];
+}
+- (void)onLoadError:(NSError *)error {
+    if (error.code == NSURLErrorCancelled) return;
+    CKLog([NSString stringWithFormat:@"web: load failed %ld %@", (long)error.code, error.localizedDescription]);
+    [self.watchdog invalidate];
+    self.reloads++;
+    if (self.reloads > 3) { [self showStuck:@"页面加载失败"]; return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self.web loadRequest:[self homeReq]];
+    });
+}
+- (void)onWatchdog {
+    if (self.loaded) return;
+    CKLog(@"web: not loaded after 15s -> reload");
+    self.reloads++;
+    if (self.reloads > 3) { [self showStuck:@"页面长时间没有显示"]; return; }
+    [self.web stopLoading];
+    [self.web loadRequest:[self homeReq]];
+}
+- (void)showStuck:(NSString *)why {
+    self.web.hidden = YES;
+    self.tip.hidden = NO;
+    self.tip.text = [NSString stringWithFormat:@"%@。\n可点「重试」，或「查看日志」发给开发者。", why];
+    self.retry.hidden = NO;
+    self.logBtn.hidden = NO;
+}
+/* 回到前台时，如果页面进程已被系统回收（URL 变空）就重载 */
+- (void)onForeground {
+    if (!self.web.hidden && (self.web.URL == nil)) {
+        CKLog(@"web: blank on foreground -> reload");
+        [self.web loadRequest:[self homeReq]];
+    }
 }
 
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures {
@@ -594,6 +656,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
 }
 
 - (void)applicationDidBecomeActive:(UIApplication *)a {
+    if ([self.window.rootViewController isKindOfClass:[VC class]]) [(VC *)self.window.rootViewController onForeground];
     if (self.bg != UIBackgroundTaskInvalid) { [a endBackgroundTask:self.bg]; self.bg = UIBackgroundTaskInvalid; }
     [self startAudio];
 }
