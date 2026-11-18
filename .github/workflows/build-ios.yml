@@ -23,7 +23,7 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p "$APP/Frameworks" "$APP/python/lib"
           xcrun -sdk iphoneos clang -target arm64-apple-ios14.0 -isysroot "$SDK" -fobjc-arc -O2 \
-            -F "$PX/ios-arm64" -framework Python -framework UIKit -framework WebKit -framework AVFoundation -framework LocalAuthentication -framework Security -framework UserNotifications -framework QuartzCore -framework Foundation \
+            -F "$PX/ios-arm64" -framework Python -framework UIKit -framework WebKit -framework AVFoundation -framework LocalAuthentication -framework Security -framework UserNotifications -framework QuartzCore -framework CoreGraphics -framework Foundation \
             -Wl,-rpath,@executable_path/Frameworks -o "$APP/115CK" ios/Sources/main.m
           cp -R "$PX/ios-arm64/Python.framework" "$APP/Frameworks/"
           rm -rf "$APP/Frameworks/Python.framework/Headers"
