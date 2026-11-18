@@ -19,6 +19,7 @@ import base64
 import difflib
 import http.client
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -83,6 +84,9 @@ def _host_allowed(host_header):
 # 前端通过 GET /api115/session（需合法 Origin/Referer）获取，
 # 之后所有 /api115/* API 请求必须携带 Authorization: Bearer <token>。
 SESSION_TOKEN = secrets.token_hex(32)
+# 启动口令：由 iOS 壳每次启动随机生成并经环境变量传入；读到后立即从环境里删除，
+# 不落盘、不写日志。没有（电脑/Pyto 手动运行）时不发 Proof，行为与以前一致。
+BOOT_TOKEN = os.environ.pop("CK115_BOOT_TOKEN", "")
 
 # POST 请求体上限（CK 级别数据远远用不到 64KB）
 MAX_POST_BODY = 2 * 1024 * 1024
@@ -6683,6 +6687,12 @@ class Handler(BaseHTTPRequestHandler):
             # 身份标记：壳用它确认 8090 上应答的是 115CK 自己，而不是别的 App
             # （实测 ios-mcp 也监听 8090，壳会把它的 404 当成首页加载 → 黑屏）。
             self.send_header("X-115CK", str(PROXY_VERSION))
+            # 身份证明：壳每次启动生成随机口令（环境变量，不落盘），请求带 nonce，
+            # 这里回 HMAC-SHA256(口令, nonce)。只抄 X-115CK 头的程序算不出这个值。
+            _nonce = self.headers.get("X-115CK-Nonce") or ""
+            if BOOT_TOKEN and 8 <= len(_nonce) <= 128:
+                self.send_header("X-115CK-Proof", hmac.new(BOOT_TOKEN.encode("utf-8"),
+                                 _nonce.encode("utf-8"), hashlib.sha256).hexdigest())
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             # CORS 严格白名单：仅当请求 Origin 属于本服务时回显该 Origin，

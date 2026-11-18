@@ -4,6 +4,8 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <UserNotifications/UserNotifications.h>
 #import <Security/Security.h>
+#import <CommonCrypto/CommonHMAC.h>
+#import <QuartzCore/QuartzCore.h>
 #if __has_include(<Python/Python.h>)
 #import <Python/Python.h>
 #else
@@ -174,6 +176,50 @@ static NSData *CKWav(const CKSeg *s, int n) {
     return d;
 }
 
+/* ===== 启动身份校验 + 原生桥门禁 =====
+   壳每次启动生成随机口令 gBootToken，经环境变量交给后端（不落盘、不写日志）。
+   壳发请求时带随机 X-115CK-Nonce，后端回 X-115CK-Proof = HMAC-SHA256(口令, nonce)。
+   别的程序即使占了 8090、抄了 X-115CK 头，也算不出 Proof；只有通过校验的页面
+   才能调用原生桥（尤其 auth 会返回 CK 解密密钥）。 */
+static NSString *gBootToken;
+static BOOL gPageVerified;
+
+static NSString *CKRandHex(int n) {
+    uint8_t b[64];
+    if (n > 64) n = 64;
+    if (SecRandomCopyBytes(kSecRandomDefault, n, b) != errSecSuccess) arc4random_buf(b, n);
+    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
+    for (int i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
+    return s;
+}
+
+static NSString *CKHmacHex(NSString *key, NSString *msg) {
+    NSData *k = [key dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *d = [msg dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char out[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, k.bytes, k.length, d.bytes, d.length, out);
+    NSMutableString *s = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [s appendFormat:@"%02x", out[i]];
+    return s;
+}
+
+static BOOL CKProofOK(NSURLResponse *r, NSString *nonce) {
+    if (!gBootToken.length || !nonce.length || ![r isKindOfClass:NSHTTPURLResponse.class]) return NO;
+    NSString *p = [(NSHTTPURLResponse *)r valueForHTTPHeaderField:@"X-115CK-Proof"];
+    return p.length > 0 && [p.lowercaseString isEqualToString:CKHmacHex(gBootToken, nonce)];
+}
+
+static BOOL CKTrustedMessage(WKScriptMessage *m) {
+    WKFrameInfo *f = m.frameInfo;
+    WKSecurityOrigin *o = f.securityOrigin;
+    NSString *h = o.host.lowercaseString;
+    BOOL ok = gPageVerified && f.isMainFrame && [o.protocol isEqualToString:@"http"] &&
+              ([h isEqualToString:@"127.0.0.1"] || [h isEqualToString:@"localhost"]) && o.port == kPort;
+    if (!ok) CKLog([NSString stringWithFormat:@"bridge: rejected %@ from %@://%@:%ld main=%d verified=%d",
+                    m.name, o.protocol, o.host, (long)o.port, f.isMainFrame, gPageVerified]);
+    return ok;
+}
+
 @interface CKBridge : NSObject <WKScriptMessageHandler>
 @property (nonatomic, strong) NSMutableDictionary<NSString *, AVAudioPlayer *> *snd;
 @property (nonatomic, strong) UIImpactFeedbackGenerator *gLight;
@@ -234,6 +280,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
 }
 
 - (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m {
+    if (!CKTrustedMessage(m)) return;
     if (![m.body isKindOfClass:NSDictionary.class]) return;
     NSString *h = m.body[@"h"], *s = m.body[@"s"];
     if ([h isKindOfClass:NSString.class]) [self haptic:h];
@@ -259,6 +306,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
     }];
 }
 - (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m {
+    if (!CKTrustedMessage(m)) return;
     if (![m.body isKindOfClass:NSDictionary.class]) return;
     NSString *title = m.body[@"title"], *body = m.body[@"body"], *nid = m.body[@"id"], *stage = m.body[@"stage"];
     if (![title isKindOfClass:NSString.class]) title = @"115CK";
@@ -319,6 +367,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
 }
 
 - (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m replyHandler:(void (^)(id, NSString *))reply {
+    if (!CKTrustedMessage(m)) { reply(@{ @"err": @"页面未通过身份校验" }, nil); return; }
     NSString *op = [m.body isKindOfClass:NSDictionary.class] ? m.body[@"op"] : nil;
     if (![op isEqualToString:@"key"]) { reply(@{ @"err": @"bad op" }, nil); return; }
     LAContext *ctx = [LAContext new];
@@ -352,6 +401,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
 
 @implementation CKSave
 - (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m {
+    if (!CKTrustedMessage(m)) return;
     if (![m.body isKindOfClass:NSDictionary.class]) return;
     NSString *name = m.body[@"name"], *b64 = m.body[@"b64"];
     if (![name isKindOfClass:NSString.class] || ![b64 isKindOfClass:NSString.class] || !b64.length) return;
@@ -394,13 +444,22 @@ static NSData *CKWav(const CKSeg *s, int n) {
 @property (nonatomic, strong) NSTimer *watchdog;
 @property (nonatomic) BOOL probing;
 @property (nonatomic) BOOL foreign;
+@property (nonatomic) BOOL badProof;
+@property (nonatomic) int heals;
+@property (nonatomic, copy) NSString *nonce;
+@property (nonatomic, strong) UIView *splash;
+@property (nonatomic, strong) UIView *tile;
+@property (nonatomic, strong) UIImageView *glyph;
+@property (nonatomic, strong) UILabel *titleLb;
+@property (nonatomic, strong) CAShapeLayer *ring;
+@property (nonatomic, strong) NSArray<CAGradientLayer *> *glows;
 - (void)onForeground;
 @end
 
 @implementation VC
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:10/255.0 green:16/255.0 blue:32/255.0 alpha:1];
+    self.view.backgroundColor = [UIColor colorWithRed:6/255.0 green:8/255.0 blue:14/255.0 alpha:1];
     WKWebViewConfiguration *c = [WKWebViewConfiguration new];
     c.allowsInlineMediaPlayback = YES;
     [c.userContentController addScriptMessageHandler:[CKBridge new] name:@"ck"];
@@ -437,46 +496,194 @@ static NSData *CKWav(const CKSeg *s, int n) {
     self.web.opaque = NO;
     self.web.backgroundColor = self.view.backgroundColor;
     self.web.scrollView.backgroundColor = self.view.backgroundColor;
-    self.web.hidden = YES;
     [self.view addSubview:self.web];
 
-    self.tip = [[UILabel alloc] initWithFrame:CGRectMake(24, 0, self.view.bounds.size.width - 48, 80)];
-    self.tip.center = CGPointMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2 - 40);
-    self.tip.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    self.tip.textColor = UIColor.whiteColor;
-    self.tip.textAlignment = NSTextAlignmentCenter;
-    self.tip.numberOfLines = 0;
-    self.tip.text = @"正在启动 115CK 后端…";
-    [self.view addSubview:self.tip];
-
-    self.retry = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.retry setTitle:@"重试" forState:UIControlStateNormal];
-    self.retry.frame = CGRectMake(0, 0, 120, 44);
-    self.retry.center = CGPointMake(self.view.bounds.size.width / 2 - 70, self.view.bounds.size.height / 2 + 40);
-    self.retry.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    [self.retry addTarget:self action:@selector(doRetry) forControlEvents:UIControlEventTouchUpInside];
-    self.retry.hidden = YES;
-    [self.view addSubview:self.retry];
-
-    self.logBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.logBtn setTitle:@"查看日志" forState:UIControlStateNormal];
-    self.logBtn.frame = CGRectMake(0, 0, 120, 44);
-    self.logBtn.center = CGPointMake(self.view.bounds.size.width / 2 + 70, self.view.bounds.size.height / 2 + 40);
-    self.logBtn.autoresizingMask = self.retry.autoresizingMask;
-    [self.logBtn addTarget:self action:@selector(showLog) forControlEvents:UIControlEventTouchUpInside];
-    self.logBtn.hidden = YES;
-    [self.view addSubview:self.logBtn];
+    [self buildSplash];
 
     [self startProbe];
 }
 
 - (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
 
+#pragma mark - 启动页（与面容解锁页同底色/同图标块，加载完成后淡出）
+
+static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWithRed:r/255.0 green:g/255.0 blue:b/255.0 alpha:a]; }
+
+- (CAGradientLayer *)glowAt:(CGPoint)c radii:(CGSize)rs color:(UIColor *)col {
+    CAGradientLayer *g = [CAGradientLayer layer];
+    g.type = kCAGradientLayerRadial;
+    CGFloat cr, cg, cb, ca;
+    [col getRed:&cr green:&cg blue:&cb alpha:&ca];
+    g.colors = @[(id)col.CGColor, (id)[UIColor colorWithRed:cr green:cg blue:cb alpha:0].CGColor];
+    g.locations = @[@0, @0.7];
+    g.startPoint = c;
+    g.endPoint = CGPointMake(c.x + rs.width, c.y + rs.height);
+    return g;
+}
+
+- (void)buildSplash {
+    UIColor *bg = CKRGB(6, 8, 14, 1);
+    self.splash = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.splash.backgroundColor = bg;
+    self.splash.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.splash];
+
+    self.glows = @[
+        [self glowAt:CGPointMake(.22, .18) radii:CGSizeMake(.46, .34) color:CKRGB(59, 130, 246, .44)],
+        [self glowAt:CGPointMake(.82, .30) radii:CGSizeMake(.40, .30) color:CKRGB(168, 85, 247, .30)],
+        [self glowAt:CGPointMake(.50, .92) radii:CGSizeMake(.50, .36) color:CKRGB(20, 184, 166, .26)] ];
+    for (CAGradientLayer *g in self.glows) [self.splash.layer addSublayer:g];
+
+    self.ring = [CAShapeLayer layer];
+    self.ring.fillColor = nil;
+    self.ring.strokeColor = CKRGB(99, 164, 255, .55).CGColor;
+    self.ring.lineWidth = 2;
+    [self.splash.layer addSublayer:self.ring];
+
+    self.tile = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 116, 116)];
+    self.tile.layer.cornerRadius = 36;
+    if (@available(iOS 13.0, *)) self.tile.layer.cornerCurve = kCACornerCurveContinuous;
+    self.tile.layer.shadowColor = CKRGB(47, 111, 232, 1).CGColor;
+    self.tile.layer.shadowOpacity = .42;
+    self.tile.layer.shadowRadius = 22;
+    self.tile.layer.shadowOffset = CGSizeMake(0, 18);
+    self.tile.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.tile.bounds cornerRadius:36].CGPath;
+    CAGradientLayer *tg = [CAGradientLayer layer];
+    tg.frame = self.tile.bounds;
+    tg.colors = @[(id)CKRGB(71, 85, 117, 1).CGColor, (id)CKRGB(39, 55, 93, 1).CGColor];
+    tg.cornerRadius = 36;
+    tg.borderWidth = 1;
+    tg.borderColor = CKRGB(255, 255, 255, .22).CGColor;
+    [self.tile.layer addSublayer:tg];
+    [self.splash addSubview:self.tile];
+
+    UIImage *img = nil;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:58 weight:UIImageSymbolWeightLight];
+        img = [UIImage systemImageNamed:@"faceid" withConfiguration:cfg] ?: [UIImage systemImageNamed:@"lock.shield" withConfiguration:cfg];
+    }
+    self.glyph = [[UIImageView alloc] initWithImage:img];
+    self.glyph.tintColor = CKRGB(228, 239, 255, 1);
+    self.glyph.contentMode = UIViewContentModeCenter;
+    self.glyph.frame = self.tile.bounds;
+    [self.tile addSubview:self.glyph];
+
+    self.titleLb = [UILabel new];
+    self.titleLb.text = @"115CK";
+    self.titleLb.font = [UIFont systemFontOfSize:28 weight:UIFontWeightBold];
+    self.titleLb.textColor = CKRGB(232, 240, 255, 1);
+    self.titleLb.textAlignment = NSTextAlignmentCenter;
+    [self.splash addSubview:self.titleLb];
+
+    self.tip = [UILabel new];
+    self.tip.font = [UIFont systemFontOfSize:14];
+    self.tip.numberOfLines = 0;
+    self.tip.textAlignment = NSTextAlignmentCenter;
+    [self.splash addSubview:self.tip];
+
+    self.retry = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.retry setTitle:@"重试" forState:UIControlStateNormal];
+    self.retry.backgroundColor = CKRGB(47, 111, 232, 1);
+    [self.retry setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.retry.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [self.retry addTarget:self action:@selector(doRetry) forControlEvents:UIControlEventTouchUpInside];
+
+    self.logBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.logBtn setTitle:@"查看日志" forState:UIControlStateNormal];
+    self.logBtn.backgroundColor = CKRGB(255, 255, 255, .09);
+    [self.logBtn setTitleColor:CKRGB(230, 234, 240, 1) forState:UIControlStateNormal];
+    self.logBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+    self.logBtn.layer.borderWidth = 1;
+    self.logBtn.layer.borderColor = CKRGB(255, 255, 255, .12).CGColor;
+    [self.logBtn addTarget:self action:@selector(showLog) forControlEvents:UIControlEventTouchUpInside];
+
+    for (UIButton *b in @[self.retry, self.logBtn]) {
+        b.layer.cornerRadius = 24;
+        b.hidden = YES;
+        [self.splash addSubview:b];
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (!self.splash) return;
+    CGRect b = self.view.bounds;
+    CGFloat W = b.size.width, H = b.size.height;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGRect big = CGRectInset(b, -W * 0.2, -H * 0.2);
+    for (CAGradientLayer *g in self.glows) g.frame = big;
+    self.tile.center = CGPointMake(W / 2, H * 0.36);
+    self.ring.bounds = CGRectMake(0, 0, 116, 116);
+    self.ring.position = self.tile.center;
+    self.ring.path = [UIBezierPath bezierPathWithRoundedRect:self.ring.bounds cornerRadius:36].CGPath;
+    [CATransaction commit];
+    CGFloat y = CGRectGetMaxY(self.tile.frame) + 24;
+    self.titleLb.frame = CGRectMake(24, y, W - 48, 36);
+    y = CGRectGetMaxY(self.titleLb.frame) + 6;
+    CGSize s = [self.tip sizeThatFits:CGSizeMake(W - 64, CGFLOAT_MAX)];
+    self.tip.frame = CGRectMake(32, y, W - 64, ceil(s.height));
+    y = CGRectGetMaxY(self.tip.frame) + 22;
+    CGFloat bw = MIN(W - 64, 300), gap = 12, w1 = (bw - gap) / 2, x0 = (W - bw) / 2;
+    self.retry.frame = CGRectMake(x0, y, w1, 48);
+    self.logBtn.frame = CGRectMake(x0 + w1 + gap, y, w1, 48);
+}
+
+- (void)setStatus:(NSString *)t level:(int)lv {
+    self.tip.text = t;
+    self.tip.textColor = lv == 2 ? CKRGB(255, 180, 174, 1) : (lv == 1 ? CKRGB(255, 205, 130, 1) : CKRGB(220, 230, 245, .62));
+    [self.view setNeedsLayout];
+}
+
+- (void)startSplashAnim {
+    if ([self.ring animationForKey:@"pulse"]) return;
+    CABasicAnimation *sc = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    sc.fromValue = @1.0; sc.toValue = @1.3;
+    CABasicAnimation *op = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    op.fromValue = @0.6; op.toValue = @0.0;
+    CAAnimationGroup *grp = [CAAnimationGroup animation];
+    grp.animations = @[sc, op];
+    grp.duration = 2.4;
+    grp.repeatCount = HUGE_VALF;
+    grp.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [self.ring addAnimation:grp forKey:@"pulse"];
+    CABasicAnimation *br = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    br.fromValue = @0.72; br.toValue = @1.0;
+    br.duration = 1.3; br.autoreverses = YES; br.repeatCount = HUGE_VALF;
+    [self.glyph.layer addAnimation:br forKey:@"breath"];
+}
+
+- (void)stopSplashAnim {
+    [self.ring removeAllAnimations];
+    [self.glyph.layer removeAllAnimations];
+}
+
+- (void)showSplash:(NSString *)status level:(int)lv buttons:(BOOL)btn {
+    self.splash.hidden = NO;
+    self.splash.alpha = 1;
+    [self.view bringSubviewToFront:self.splash];
+    [self setStatus:status level:lv];
+    self.retry.hidden = !btn;
+    self.logBtn.hidden = !btn;
+    [self startSplashAnim];
+}
+
+- (void)hideSplash {
+    if (self.splash.hidden) return;
+    [UIView animateWithDuration:0.45 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self.splash.alpha = 0;
+    } completion:^(BOOL fin) {
+        if (self.splash.alpha == 0) { self.splash.hidden = YES; [self stopSplashAnim]; }
+    }];
+}
+
+#pragma mark - 后端探测（认身份，不只看端口）
+
 - (void)startProbe {
     self.tries = 0;
-    self.retry.hidden = YES;
-    self.logBtn.hidden = YES;
-    self.tip.text = @"正在启动 115CK 后端…";
+    self.foreign = NO;
+    self.badProof = NO;
+    [self showSplash:@"正在启动服务…" level:0 buttons:NO];
     [self.timer invalidate];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:0.3 target:self selector:@selector(probe) userInfo:nil repeats:YES];
 }
@@ -486,73 +693,88 @@ static NSData *CKWav(const CKSeg *s, int n) {
     if (self.tries > 66) {
         [self.timer invalidate];
         self.probing = NO;
-        self.tip.hidden = NO;
-        self.tip.text = self.foreign
-            ? @"端口 8090 被其他 App 占用（如 ios-mcp），115CK 后端无法接管。\n请先关闭占用 8090 的服务，再点「重试」。"
-            : @"后端未能在 20 秒内启动。\n可点「查看日志」，或重启 App。";
-        self.retry.hidden = NO;
-        self.logBtn.hidden = NO;
-        CKLog(self.foreign ? @"probe: gave up, 8090 answered by another app" : @"probe: gave up, backend not up in 20s");
+        NSString *m;
+        if (self.badProof) m = @"后端身份校验失败（口令不匹配）。\n请重启 App；仍然如此请点「查看日志」。";
+        else if (self.foreign) m = @"端口 8090 被其他 App 占用\n（如 ios-mcp），115CK 无法接管。\n请先关闭占用它的服务，再点「重试」。";
+        else m = @"服务未能在 20 秒内启动。\n可点「查看日志」，或重启 App。";
+        [self showSplash:m level:2 buttons:YES];
+        CKLog([NSString stringWithFormat:@"probe: gave up (foreign=%d badProof=%d)", self.foreign, self.badProof]);
         return;
     }
     if (self.probing || !PortOpen()) return;
     /* 端口通 ≠ 115CK 起来了：别的 App（实测 ios-mcp）也可能监听 8090。
-       只认带 X-115CK 响应头的应答，否则继续等，不把别人的 404 当首页加载。 */
+       请求带随机 nonce，只认后端用本次启动口令算出的 HMAC 证明，别人抄头也伪造不了。 */
     self.probing = YES;
+    NSString *pn = CKRandHex(16);
     NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/manifest.webmanifest", kPort]]];
     rq.HTTPMethod = @"HEAD";
     rq.timeoutInterval = 2;
     rq.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    [rq setValue:pn forHTTPHeaderField:@"X-115CK-Nonce"];
     [[NSURLSession.sharedSession dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         NSString *mark = [r isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)r valueForHTTPHeaderField:@"X-115CK"] : nil;
+        BOOL proof = CKProofOK(r, pn);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.probing = NO;
             if (!self.timer.valid) return;
-            if (mark.length) {
+            if (proof) {
                 [self.timer invalidate];
-                CKLog([NSString stringWithFormat:@"probe: 115CK backend v%@ ready", mark]);
-                self.tip.hidden = YES;
-                self.retry.hidden = YES;
-                self.logBtn.hidden = YES;
-                self.web.hidden = NO;
+                CKLog([NSString stringWithFormat:@"probe: 115CK backend v%@ verified", mark]);
+                [self setStatus:@"正在载入界面…" level:0];
                 [self.web loadRequest:[self homeReq]];
+            } else if (mark.length) {
+                if (!self.badProof) CKLog(@"probe: 115CK answered but proof invalid");
+                self.badProof = YES;
             } else if (r && !self.foreign) {
                 self.foreign = YES;
-                CKLog(@"probe: 8090 answered WITHOUT X-115CK (another app owns the port), waiting");
-                self.tip.text = @"正在启动 115CK 后端…\n（检测到其他 App 占用 8090，等待接管）";
+                CKLog(@"probe: 8090 answered by another app (no X-115CK), waiting");
+                [self setStatus:@"检测到其他 App 占用 8090，等待接管…" level:1];
             }
         });
     }] resume];
 }
 
-- (void)doRetry { self.reloads = 0; self.foreign = NO; self.web.hidden = YES; self.tip.hidden = NO; [self startProbe]; }
+- (void)doRetry { self.reloads = 0; self.heals = 0; [self startProbe]; }
 
 - (void)showLog {
     NSString *p = [gWork stringByAppendingPathComponent:@"embedded_boot.log"];
-    if (![NSFileManager.defaultManager fileExistsAtPath:p]) { self.tip.text = @"还没有日志文件。"; return; }
+    if (![NSFileManager.defaultManager fileExistsAtPath:p]) { [self setStatus:@"还没有日志文件。" level:1]; return; }
     UIActivityViewController *a = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:p]] applicationActivities:nil];
     a.popoverPresentationController.sourceView = self.logBtn;
     [self presentViewController:a animated:YES completion:nil];
 }
 
-/* 黑屏自愈：iOS 在后台/内存紧张时会杀掉 WebKit 页面进程，原来没处理 → 页面永远黑着。
-   进程被杀、加载失败、或 15 秒内页面没渲染完成，都记日志并自动重载。 */
+#pragma mark - WebView 状态
+
+/* 每次加载都带新的随机 nonce，响应里的 Proof 必须对得上，页面才算「是 115CK 自己的」。 */
+- (NSURLRequest *)reqForURL:(NSURL *)u {
+    self.nonce = CKRandHex(16);
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:u];
+    rq.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    [rq setValue:self.nonce forHTTPHeaderField:@"X-115CK-Nonce"];
+    return rq;
+}
 - (NSURLRequest *)homeReq {
-    return [NSURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", kPort]]];
+    return [self reqForURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", kPort]]];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     CKLog(@"web: content process terminated -> reload");
+    gPageVerified = NO;
+    [self showSplash:@"正在恢复界面…" level:0 buttons:NO];
     [webView loadRequest:[self homeReq]];
 }
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     self.loaded = NO;
+    gPageVerified = NO;
     [self.watchdog invalidate];
     self.watchdog = [NSTimer scheduledTimerWithTimeInterval:15 target:self selector:@selector(onWatchdog) userInfo:nil repeats:NO];
 }
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    if (!gPageVerified) { CKLog(@"web: finished but page not verified, keep splash"); return; }
     self.loaded = YES;
     [self.watchdog invalidate];
     CKLog(@"web: page loaded");
+    [self hideSplash];
 }
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     [self onLoadError:error];
@@ -561,7 +783,7 @@ static NSData *CKWav(const CKSeg *s, int n) {
     [self onLoadError:error];
 }
 - (void)onLoadError:(NSError *)error {
-    /* 探测进行中（含因非 115CK 响应被取消的那次导航，WebKit 报 102）由探测负责加载，这里不抢着重载 */
+    /* 探测进行中（含因校验失败被取消的那次导航，WebKit 报 102）由探测负责加载，这里不抢着重载 */
     if (error.code == NSURLErrorCancelled || self.timer.valid) return;
     CKLog([NSString stringWithFormat:@"web: load failed %ld %@", (long)error.code, error.localizedDescription]);
     [self.watchdog invalidate];
@@ -580,40 +802,50 @@ static NSData *CKWav(const CKSeg *s, int n) {
     [self.web loadRequest:[self homeReq]];
 }
 - (void)showStuck:(NSString *)why {
-    self.web.hidden = YES;
-    self.tip.hidden = NO;
-    self.tip.text = [NSString stringWithFormat:@"%@。\n可点「重试」，或「查看日志」发给开发者。", why];
-    self.retry.hidden = NO;
-    self.logBtn.hidden = NO;
+    [self showSplash:[NSString stringWithFormat:@"%@。\n可点「重试」，或「查看日志」发给开发者。", why] level:2 buttons:YES];
 }
 /* 回到前台时，如果页面进程已被系统回收（URL 变空）就重载 */
 - (void)onForeground {
-    if (!self.web.hidden && (self.web.URL == nil)) {
+    if (self.splash.hidden && self.web.URL == nil) {
         CKLog(@"web: blank on foreground -> reload");
+        gPageVerified = NO;
+        [self showSplash:@"正在恢复界面…" level:0 buttons:NO];
         [self.web loadRequest:[self homeReq]];
     }
 }
 
-/* 第二道保险：主页面响应不是 115CK 发的（没有 X-115CK 头）就拒绝显示，回到探测等待，
-   避免把别的 App 在 8090 上的 404 JSON 当首页显示成「黑屏」。 */
+/* 主页面响应必须带正确的 Proof：
+   · 有 Proof → 是本次启动的 115CK 后端，放行并允许页面调用原生桥；
+   · 有 X-115CK 但没 Proof → 多半是页面 JS 触发的刷新（没带 nonce），带 nonce 重发一次；
+   · 都没有 → 别的程序在 8090 上应答（如 ios-mcp 的 404），拒绝显示，回到探测等待。 */
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     NSURLResponse *r = navigationResponse.response;
     NSString *h = r.URL.host.lowercaseString;
     BOOL local = [h isEqualToString:@"127.0.0.1"] || [h isEqualToString:@"localhost"];
-    if (navigationResponse.isForMainFrame && local && [r isKindOfClass:NSHTTPURLResponse.class]) {
-        NSString *mark = [(NSHTTPURLResponse *)r valueForHTTPHeaderField:@"X-115CK"];
-        if (!mark.length) {
-            CKLog([NSString stringWithFormat:@"web: main frame from non-115CK server (HTTP %ld) -> cancel, re-probe", (long)((NSHTTPURLResponse *)r).statusCode]);
-            decisionHandler(WKNavigationResponsePolicyCancel);
-            [self.watchdog invalidate];
-            self.web.hidden = YES;
-            self.tip.hidden = NO;
-            self.foreign = YES;
-            [self startProbe];
-            return;
-        }
+    if (!(navigationResponse.isForMainFrame && local && [r isKindOfClass:NSHTTPURLResponse.class])) {
+        decisionHandler(WKNavigationResponsePolicyAllow);
+        return;
     }
-    decisionHandler(WKNavigationResponsePolicyAllow);
+    NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
+    if (CKProofOK(hr, self.nonce)) {
+        gPageVerified = YES;
+        self.heals = 0;
+        decisionHandler(WKNavigationResponsePolicyAllow);
+        return;
+    }
+    gPageVerified = NO;
+    NSString *mark = [hr valueForHTTPHeaderField:@"X-115CK"];
+    decisionHandler(WKNavigationResponsePolicyCancel);
+    if (mark.length && self.heals < 3) {
+        self.heals++;
+        CKLog(@"web: main frame from 115CK without valid proof -> reload with nonce");
+        [self.web loadRequest:[self reqForURL:r.URL]];
+        return;
+    }
+    CKLog([NSString stringWithFormat:@"web: main frame rejected (HTTP %ld, X-115CK=%@) -> re-probe", (long)hr.statusCode, mark.length ? @"yes" : @"no"]);
+    [self.watchdog invalidate];
+    [self startProbe];
+    if (!mark.length) { self.foreign = YES; [self setStatus:@"检测到其他 App 占用 8090，等待接管…" level:1]; }
 }
 
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures {
@@ -681,6 +913,8 @@ static NSData *CKWav(const CKSeg *s, int n) {
     freopen(logp.UTF8String, "a", stdout);
     freopen(logp.UTF8String, "a", stderr);
     SyncBackend();
+    gBootToken = CKRandHex(32);
+    setenv("CK115_BOOT_TOKEN", gBootToken.UTF8String, 1);
     setenv("CK115_EMBEDDED", "1", 1);
     setenv("HOME", docs.UTF8String, 1);
     setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
