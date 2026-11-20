@@ -103,5 +103,37 @@ try:
 except ValueError as e:
     check("改了扩展名仍被拒绝", "扩展名" in str(e), str(e))
 
+# 5) 你的真实场景：文件夹记忆里记着别的剧（诛仙 206484），点「立即重试」大主宰那条，不能串到诛仙
+sys.modules.pop('unittest', None)
+p.TMDB_API_URL = "https://api.themoviedb.org/3"
+DET = {"226045": {"id": 226045, "name": "大主宰", "original_name": "大主宰", "first_air_date": "2023-06-30"},
+       "206484": {"id": 206484, "name": "诛仙", "original_name": "诛仙", "first_air_date": "2022-08-02"}}
+SEASON[('206484', 1)] = {"episodes": [{"episode_number": i, "name": "诛仙第%d集" % i} for i in range(1, 27)]}
+def fake_get2(path, token, params=None, timeout=20, refresh=False):
+    if path.startswith('search/'):
+        q = (params or {}).get('query', '')
+        if '大主宰' in q: return {"results": [dict(DET["226045"], popularity=50)]}
+        if '诛仙' in q: return {"results": [dict(DET["206484"], popularity=50)]}
+        return {"results": []}
+    if path.endswith('/alternative_titles') or path.endswith('/translations'): return {"results": [], "translations": []}
+    m = re.fullmatch(r'tv/(\d+)/season/(\d+)', path)
+    if m:
+        k = (m.group(1), int(m.group(2)))
+        if k in SEASON: return SEASON[k]
+        raise ValueError("TMDB 页面或 ID 不存在")
+    m = re.fullmatch(r'tv/(\d+)', path)
+    if m: return dict(DET[m.group(1)], status="Returning Series", genres=[], origin_country=["CN"], original_language="zh")
+    return {}
+p._tmdb_get = fake_get2
+p._folder_correction_save("/爱影", "tv", 206484, 4)
+p._failure_get = lambda rid: record
+captured.clear()
+try:
+    res = p.retry_failure_record(params)
+    it = captured["items"][0]
+    check("文件夹记忆是诛仙时，重试大主宰仍匹配到大主宰", it.get("tmdb_id") == 226045 and "第 100 集" in it["new_name"], (it.get("tmdb_id"), it.get("new_name")))
+except ValueError as e:
+    check("文件夹记忆是诛仙时，重试大主宰仍匹配到大主宰", False, str(e))
+
 print('\n%d 项失败' % len(fails) if fails else '\n全部通过')
 sys.exit(1 if fails else 0)

@@ -1091,6 +1091,27 @@ def _reidentify_failure_item(item, params, context):
         return None, str(fresh.get("error") or fresh.get("warning") or "重新识别仍未匹配到 TMDB 条目")[:200]
     if fresh.get("warning") or fresh.get("low_confidence"):
         return None, str(fresh.get("warning") or "重新识别的匹配可信度偏低，请用「修正匹配」确认")[:200]
+    # 最后一道核对：文件名里的片名必须和匹配到的 TMDB 条目对得上，否则宁可拒绝也不静默用错
+    # （曾出现文件夹里放进新剧后，被旧的文件夹记忆串到别的剧上）。
+    try:
+        parsed_q = str(parse_media_filename(str(item.get("original") or ""), str(item.get("path") or ""),
+                                            1, allow_sequence=False).get("query") or "").strip()
+        if parsed_q and fresh.get("matched_title"):
+            fake = {"name": fresh.get("matched_title"), "original_name": fresh.get("original_title") or "",
+                    "title": fresh.get("matched_title"), "original_title": fresh.get("original_title") or "",
+                    "id": fresh.get("tmdb_id")}
+            kind = "movie" if fresh.get("media_type") == "movie" else "tv"
+            sim, _via = _verify_title_against_tmdb(parsed_q, fake, kind,
+                                                   str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip())
+            if sim < 0.45:
+                _record_diagnostic("warning", "retry", "重新识别结果与文件名片名不符，已拒绝",
+                                   {"failure_id": str(item.get("fid")), "query": parsed_q[:80],
+                                    "matched": str(fresh.get("matched_title"))[:80],
+                                    "tmdb_id": str(fresh.get("tmdb_id")), "sim": round(sim, 2)})
+                return None, "文件名片名《%s》与匹配到的《%s》不符，已拒绝（可点「修正匹配」手动指定）" % (
+                    parsed_q[:40], str(fresh.get("matched_title"))[:40])
+    except Exception as _e:
+        _swallow("_reidentify_failure_item:verify", _e)
     merged = dict(item)
     merged.update(_safe_failure_item(fresh))
     for key in ("fid", "original", "source_cid", "path"):
@@ -3215,6 +3236,9 @@ def build_tmdb_proposals(params):
         item_target_id = (target_id or inherited_tmdb_id or
                           (folder_mapping or {}).get("tmdb_id") or
                           ((remembered or {}).get("tmdb_id") if not inherited_tmdb_id else None))
+        # 这个 ID 是不是「用户/文件自己明确给的」：只有这类才免核对；来自记忆（文件夹记忆、
+        # 片名记忆）的 ID 只是推测，文件夹里后来放进别的剧时会串到错误的剧上，必须核对标题。
+        id_is_explicit = bool(target_id or inherited_tmdb_id)
         if not re.fullmatch(r"\d{1,20}", fid) or not original:
             continue
         # 以用户模板为准：只有真正符合模板的文件才算“已规范”。
@@ -3224,6 +3248,7 @@ def build_tmdb_proposals(params):
         extracted_named_id = _extract_tmdb_id(original)
         if extracted_named_id and not named_compliant and not item_target_id:
             item_target_id = extracted_named_id
+            id_is_explicit = True
             if not item_target_type:
                 if media_mode in ("movie", "tv"):
                     item_target_type = media_mode
@@ -3483,7 +3508,7 @@ def build_tmdb_proposals(params):
                 # TMDB 的电影 ID 与电视剧 ID 是两套独立编号，数字会重叠。
                 # 用户/记忆给的是"某个 ID"，按我们推断的类型去查，可能静默取到一部无关作品。
                 # 凡是来自记忆（不是用户这次明确指定）的 ID，都要拿文件名标题核对一遍。
-                if not item_target_id and query:
+                if not id_is_explicit and query:
                     _sim, _via = _verify_title_against_tmdb(
                         str(parsed.get("query") or query), selected,
                         "movie" if media_type == "movie" else "tv", token)
@@ -3491,6 +3516,8 @@ def build_tmdb_proposals(params):
                         _record_diagnostic("warning", "memory_mismatch",
                                            "记忆里的 TMDB ID 与文件名标题不符，已忽略记忆",
                                            {"query": str(query)[:80], "id": str(effective_target_id),
+                                            "source": ("文件夹记忆" if (folder_mapping and str(folder_mapping.get("tmdb_id")) == str(effective_target_id)) else "片名记忆"),
+                                            "path": str(path)[:120],
                                             "picked": str(selected.get("title") or selected.get("name") or "")[:80],
                                             "sim": round(_sim, 2)})
                         effective_target_id, selected, confidence = None, None, 0.0
