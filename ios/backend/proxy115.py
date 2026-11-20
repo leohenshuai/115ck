@@ -1051,6 +1051,53 @@ def build_diagnostic_zip(params):
             "size": len(data)}
 
 
+
+
+def _check_failure_new_name(original, new_name):
+    if not original or not new_name or len(new_name) > 255 or _safe_media_name(new_name) != new_name:
+        raise ValueError("纠错后的目标文件名无效")
+    if os.path.splitext(original)[1].lower() != os.path.splitext(new_name)[1].lower():
+        raise ValueError("纠错时必须保留原视频扩展名")
+
+def _reidentify_failure_item(item, params, context):
+    """「待处理」记录里没有 TMDB 匹配（旧版识别失败时留下的）：重试前先用当前识别逻辑重新识别一次。
+    成功则返回带完整匹配信息的新 item；失败返回 (None, 原因)，原因是识别阶段给出的真实原因。"""
+    fid = str(item.get("fid") or "")
+    entry = {"fid": fid, "name": item.get("original"), "path": item.get("path") or "",
+             "source_cid": item.get("source_cid") or ""}
+    if item.get("season") is not None and item.get("episode") is not None:
+        entry["force_season"], entry["force_episode"] = item.get("season"), item.get("episode")
+    req = {
+        "files": [entry],
+        "tmdb_token": str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip(),
+        "media_type": str(item.get("media_type") or params.get("media_type") or "auto"),
+        "language": str(params.get("language") or "zh-CN"),
+        "default_season": params.get("default_season") or 1,
+        "tv_template": context.get("tv_template") or params.get("tv_template") or DEFAULT_TV_TEMPLATE,
+        "movie_template": context.get("movie_template") or params.get("movie_template") or DEFAULT_MOVIE_TEMPLATE,
+        "rules": params.get("rules") or [],
+        "skip_named": True, "classify_named": True,
+    }
+    if req["media_type"] not in ("auto", "movie", "tv", "anime"):
+        req["media_type"] = "auto"
+    try:
+        preview = build_tmdb_proposals(req)
+    except ValueError as exc:
+        return None, str(exc)[:200]
+    fresh = ((preview or {}).get("items") or [None])[0]
+    if not fresh:
+        return None, "重新识别没有返回结果"
+    if fresh.get("status") == "error" or not fresh.get("tmdb_id") or not fresh.get("new_name"):
+        return None, str(fresh.get("error") or fresh.get("warning") or "重新识别仍未匹配到 TMDB 条目")[:200]
+    if fresh.get("warning") or fresh.get("low_confidence"):
+        return None, str(fresh.get("warning") or "重新识别的匹配可信度偏低，请用「修正匹配」确认")[:200]
+    merged = dict(item)
+    merged.update(_safe_failure_item(fresh))
+    for key in ("fid", "original", "source_cid", "path"):
+        if key in item:
+            merged[key] = item[key]
+    return merged, ""
+
 def retry_failure_record(params):
     record_id = str(params.get("failure_id") or "").strip()
     if not re.fullmatch(r"[0-9a-f]{16,32}", record_id):
@@ -1074,13 +1121,13 @@ def retry_failure_record(params):
     new_name = str(item.get("new_name") or "")
     if not re.fullmatch(r"\d{1,20}", fid):
         raise ValueError("原文件 ID 无效")
-    if not original or not new_name or len(new_name) > 255 or _safe_media_name(new_name) != new_name:
-        raise ValueError("纠错后的目标文件名无效")
-    if os.path.splitext(original)[1].lower() != os.path.splitext(new_name)[1].lower():
-        raise ValueError("纠错时必须保留原视频扩展名")
     context = dict(record.get("context") or {})
     context.update(_safe_failure_context(params))
     operation = str(record.get("operation") or "organize")
+    needs_reidentify = (operation == "attention" and
+                        not re.fullmatch(r"\d{1,10}", str(item.get("tmdb_id") or "")))
+    if not needs_reidentify:
+        _check_failure_new_name(original, new_name)
     rename_only = operation == "rename" or (
         operation == "attention" and context.get("move_enabled") is False)
     if operation == "attention" and context.get("rename_enabled") is False:
@@ -1088,6 +1135,18 @@ def retry_failure_record(params):
         item["named"] = True
         new_name = original
     if operation == "attention" and not rename_only:
+        # 记录里没有 TMDB 匹配（旧版识别失败留下的，或冲突已解除）：先自动重新识别，
+        # 不再要求用户必须先走一遍「修正匹配」。识别不了才报错，并写出识别阶段的真实原因。
+        if not re.fullmatch(r"\d{1,10}", str(item.get("tmdb_id") or "")):
+            fresh_item, why = _reidentify_failure_item(item, params, context)
+            if fresh_item is None:
+                raise ValueError("自动重新识别未成功：%s（可点「修正匹配」手动指定）" % (why or "未知原因"))
+            item = fresh_item
+            new_name = str(item.get("new_name") or "")
+            _check_failure_new_name(original, new_name)
+            _record_diagnostic("info", "retry", "待处理项缺少匹配，已自动重新识别",
+                               {"failure_id": record_id, "fid": fid,
+                                "tmdb_id": str(item.get("tmdb_id")), "new_name": new_name[:120]})
         media_type = str(item.get("media_type") or "")
         if media_type not in ("movie", "tv", "anime"):
             raise ValueError("请先确认媒体类型后再重试")

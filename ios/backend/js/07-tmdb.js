@@ -925,7 +925,11 @@
           window.addLog("重试分类整理前，请先选择电影和电视剧媒体库目录", "warn"); return;
         }
         retryBtn.disabled = true; retryBtn.textContent = "重试中…";
-        var request = Object.assign({ failure_id: record.id, cookie: resolveCk(), item: item },
+        /* 记录里没有 TMDB 匹配时，后端会先自动重新识别，需要当前的密钥/语言/命名模板 */
+        var request = Object.assign({ failure_id: record.id, cookie: resolveCk(), item: item,
+          tmdb_token: tmdbTokenValue(), language: langEl.value, default_season: Number(seasonEl.value) || 1,
+          tv_template: selectedTemplate(tvTemplateEl, tvCustomEl),
+          movie_template: selectedTemplate(movieTemplateEl, movieCustomEl), rules: rules },
           currentFailureContext());
         // 当前界面未选目录时保留失败记录中的原目标目录，避免空值覆盖。
         ["movie_cid", "tv_cid", "anime_cid"].forEach(function (key) {
