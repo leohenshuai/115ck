@@ -2052,11 +2052,12 @@ def fetch(url, data=None, timeout=15, cookie=None, extra_headers=None, throttle=
 
 # ==================== TMDB 媒体识别与命名 ====================
 
-AIRING_CACHE_TTL = 6 * 3600  # 连载中的剧/季：缓存 6 小时，TMDB 新增集数后能较快识别
+EPISODE_LOOKAHEAD = 5  # 资源站抢先 TMDB 的集数上限：集号 ≤ 已知最大集号 + 5 时用通用集名放行
+AIRING_CACHE_TTL = 2 * 3600  # 连载中的剧/季：缓存 2 小时（原 6 小时），TMDB 新增集数后更快识别
 
 
 def _tmdb_cache_ttl(path, data):
-    """搜索 7 天；已完结的剧/季 30 天；连载中（含近 3 天刚播、未来待播、缺播出日期）缩短为 6 小时。"""
+    """搜索 7 天；已完结的剧/季 30 天；连载中（含近 3 天刚播、未来待播、缺播出日期）缩短为 2 小时。"""
     path = str(path or "")
     if path.startswith("search/"):
         return 7 * 86400
@@ -2197,6 +2198,65 @@ def _render_name_template(template, values):
     rendered = re.sub(r"(?:\s+-){2,}", " -", rendered)
     return _safe_media_name(rendered)
 
+
+
+_VERSION_TAGS = (
+    ("DV", r"(?i)(?<![a-z0-9])(?:dv|dovi|dolby[ ._-]?vision)(?![a-z0-9])"),
+    ("HDR10+", r"(?i)hdr10\+|hdr10plus"),
+    ("HDR", r"(?i)(?<![a-z0-9])hdr(?:10)?(?![a-z0-9+])"),
+    ("REMUX", r"(?i)remux"),
+    ("BluRay", r"(?i)blu-?ray|bdrip"),
+    ("WEB-DL", r"(?i)web-?dl|webrip"),
+    ("2160p", r"(?i)2160p|(?<![a-z0-9])4k(?![a-z0-9])"),
+    ("1080p", r"(?i)1080p"),
+    ("720p", r"(?i)720p"),
+    ("H265", r"(?i)h\.?265|hevc|x265"),
+    ("H264", r"(?i)h\.?264|avc|x264"),
+)
+
+
+def _version_labels(original):
+    """从原文件名提取「版本标记」（HDR/DV/多音轨/来源/清晰度/编码），用于区分同一集的多个版本。"""
+    stem = os.path.splitext(str(original or ""))[0]
+    labels = []
+    for label, pattern in _VERSION_TAGS:
+        if re.search(pattern, stem):
+            labels.append(label)
+    if "HDR10+" in labels and "HDR" in labels:
+        labels.remove("HDR")
+    m = re.search(r"(?i)(\d)\s*audios?", stem)
+    if m:
+        labels.append("%sAudios" % m.group(1))
+    return labels
+
+
+def _disambiguate_same_target(group):
+    """同一目录里多个视频将变成同名文件：用「各版本之间不同的标记」补后缀区分；
+    区分不出来才返回 False（交给人工）。成功时就地改写 new_name，并留下说明。"""
+    per = [_version_labels(p.get("original")) for p in group]
+    common = set(per[0])
+    for labels in per[1:]:
+        common &= set(labels)
+    suffixes = []
+    for labels in per:
+        diff = [x for x in labels if x not in common]
+        suffixes.append(" ".join(diff))
+    # 每个版本都要有非空且互不相同的后缀，否则无法区分
+    if any(not x for x in suffixes) and len([x for x in suffixes if not x]) > 1:
+        return False
+    if len(set(suffixes)) != len(suffixes):
+        return False
+    for p, suf in zip(group, suffixes):
+        if not suf:
+            continue  # 只有一个「基础版」可以保持原样，其余版本带后缀
+        stem, ext = os.path.splitext(p["new_name"])
+        tm = re.search(r"\s*\[tmdbid-\d+\]$", stem)
+        tail = tm.group(0) if tm else ""
+        base = stem[:len(stem) - len(tail)] if tail else stem
+        p["new_name"] = _safe_media_name("%s [%s]%s" % (base.rstrip(), suf, tail)) + ext
+        p["soft_note"] = "；".join(x for x in (p.get("soft_note"), "同集有多个版本，已在文件名加 [%s] 以区分" % suf) if x)
+        p["version_suffix"] = suf
+    return True
 
 def _norm_title(text):
     text = str(text or "").casefold()
@@ -3482,6 +3542,7 @@ def build_tmdb_proposals(params):
             elif media_type == "tv" and media_mode in ("auto", "tv"):
                 if _is_jp_anime(selected, token, language, anime_cache):
                     media_type = "anime"
+            missing_note = ""
             if media_type == "movie":
                 title = selected.get("title") or selected.get("original_title") or query
                 year = str(selected.get("release_date") or "")[:4] or parsed["year"]
@@ -3504,6 +3565,7 @@ def build_tmdb_proposals(params):
                 ep = episode_map.get(parsed["episode"])
                 if not ep:
                     # 缓存的季数据可能是连载期间的旧版本：缺集时绕过缓存强制重拉一次
+                    cached_max = max(episode_map) if episode_map else 0
                     fresh = _tmdb_get(
                         "tv/%s/season/%d" % (selected.get("id"), parsed["season"]),
                         token, {"language": language}, refresh=True)
@@ -3512,8 +3574,28 @@ def build_tmdb_proposals(params):
                                    for e in fresh.get("episodes", [])
                                    if e.get("episode_number") is not None}
                     ep = episode_map.get(parsed["episode"])
+                    # 留证据：重拉前后各有几集、最大集号，下次再缺集时能在故障包里分辨
+                    # 是「缓存旧」（重拉后变多）还是「接口本来就没返回」（前后一样）。
+                    _record_diagnostic("info" if ep else "warning", "episode_missing", "季数据缺集，已强制重拉", {
+                        "tmdb_id": str(selected.get("id")), "season": str(parsed["season"]),
+                        "want_episode": str(parsed["episode"]),
+                        "cached_max": str(cached_max), "fresh_count": str(len(episode_map)),
+                        "fresh_max": str(max(episode_map) if episode_map else 0),
+                        "found_after_refresh": "yes" if ep else "no"})
                 if not ep:
-                    raise ValueError("TMDB 中没有 S%02dE%02d" % (parsed["season"], parsed["episode"]))
+                    # 剧已经确认（走到这里说明 TMDB 条目已匹配成功），只是这一集暂时没有元数据：
+                    # 连载剧资源站常比 TMDB 抢先一两集。集号落在「已知最大集号 + 合理范围」内就用
+                    # 通用集名放行，不转人工；明显离谱（远超已知范围）才报错。
+                    known_max = max(episode_map) if episode_map else 0
+                    if (media_type in ("tv", "anime") and known_max > 0 and
+                            parsed["episode"] <= known_max + EPISODE_LOOKAHEAD):
+                        generic = "第 %d 集" % parsed["episode"]
+                        ep = {"name": generic, "_generic": True}
+                        missing_note = "TMDB 暂无 S%02dE%02d 的集名（已知到第 %d 集），先用「%s」命名，TMDB 补全后可重新整理" % (
+                            parsed["season"], parsed["episode"], known_max, generic)
+                    else:
+                        raise ValueError("TMDB 第 %d 季目前只有 %d 集（最大集号 %d），没有 S%02dE%02d" % (
+                            parsed["season"], len(episode_map), known_max, parsed["season"], parsed["episode"]))
                 episode_title = ep.get("name") or ""
                 title = show_title
                 year = show_year
@@ -3560,6 +3642,9 @@ def build_tmdb_proposals(params):
                 "tag_hint": _tag_hint(selected, media_type,
                                       parsed["season"] is not None and parsed["episode"] is not None),
             }
+            if missing_note:
+                proposal["soft_note"] = missing_note
+                proposal["episode_pending"] = True
             rule_dir = _match_rule_dir(rules, original)
             if rule_dir:
                 proposal["rule_dir"] = rule_dir
@@ -3624,9 +3709,14 @@ def build_tmdb_proposals(params):
             target_groups.setdefault(key, []).append(proposal)
     for same_target in target_groups.values():
         if len(same_target) > 1:
+            if _disambiguate_same_target(same_target):
+                # 加后缀后仍可能与同目录别的文件重名（极少见），再查一遍
+                names = [p["new_name"].casefold() for p in same_target]
+                if len(set(names)) == len(names):
+                    continue
             for proposal in same_target:
                 proposal["status"] = "error"
-                proposal["error"] = "同一目录有多个视频将变成同名文件，请分别处理或手动修改"
+                proposal["error"] = "同一目录有多个视频将变成同名文件，且无法从文件名区分版本，请分别处理或手动修改"
                 proposal["low_confidence"] = True
     source_by_fid = {str((x or {}).get("fid") or ""): x for x in files if isinstance(x, dict)}
     for proposal in proposals:

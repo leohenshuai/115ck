@@ -1717,7 +1717,8 @@
         ["new_name", "media_type", "tmdb_id", "matched_title", "poster_path", "year", "file_year",
          "season", "episode", "episode_title", "confidence", "low_confidence",
          "candidates", "status", "named", "suggested_name", "warning", "error",
-         "rule_dir", "matched_alias", "matched_language", "aliases", "ai_assisted", "ai_title"].forEach(function (key) {
+         "rule_dir", "matched_alias", "matched_language", "aliases", "ai_assisted", "ai_title",
+         "soft_note", "episode_pending", "version_suffix"].forEach(function (key) {
           if (fresh[key] !== undefined) candidate[key] = fresh[key];
           else delete candidate[key];
         });
@@ -2137,6 +2138,12 @@
         var episode = document.createElement("div"); episode.className = "media-preview-episodes";
         episode.textContent = "▣ S" + String(item.season).padStart(2, "0") + "E" + String(item.episode).padStart(2, "0") +
           (item.episode_title ? " · " + item.episode_title : ""); body.appendChild(episode);
+      }
+      /* 自动放行时的说明（TMDB 暂无该集集名、同集多版本已加后缀等）：卡片上直接可见，不用展开详情 */
+      if (item.soft_note && item.status !== "named") {
+        var softNote = document.createElement("div"); softNote.className = "media-preview-episodes";
+        softNote.style.cssText = "color:#e3b341;font-size:11.5px;line-height:1.5;white-space:normal";
+        softNote.textContent = "ℹ " + item.soft_note; body.appendChild(softNote);
       }
       top.appendChild(body); top.appendChild(check); box.appendChild(top);
 
