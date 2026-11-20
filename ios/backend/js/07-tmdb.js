@@ -1718,7 +1718,7 @@
          "season", "episode", "episode_title", "confidence", "low_confidence",
          "candidates", "status", "named", "suggested_name", "warning", "error",
          "rule_dir", "matched_alias", "matched_language", "aliases", "ai_assisted", "ai_title",
-         "soft_note", "episode_pending", "version_suffix"].forEach(function (key) {
+         "soft_note", "episode_pending"].forEach(function (key) {
           if (fresh[key] !== undefined) candidate[key] = fresh[key];
           else delete candidate[key];
         });

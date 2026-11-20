@@ -2200,63 +2200,6 @@ def _render_name_template(template, values):
 
 
 
-_VERSION_TAGS = (
-    ("DV", r"(?i)(?<![a-z0-9])(?:dv|dovi|dolby[ ._-]?vision)(?![a-z0-9])"),
-    ("HDR10+", r"(?i)hdr10\+|hdr10plus"),
-    ("HDR", r"(?i)(?<![a-z0-9])hdr(?:10)?(?![a-z0-9+])"),
-    ("REMUX", r"(?i)remux"),
-    ("BluRay", r"(?i)blu-?ray|bdrip"),
-    ("WEB-DL", r"(?i)web-?dl|webrip"),
-    ("2160p", r"(?i)2160p|(?<![a-z0-9])4k(?![a-z0-9])"),
-    ("1080p", r"(?i)1080p"),
-    ("720p", r"(?i)720p"),
-    ("H265", r"(?i)h\.?265|hevc|x265"),
-    ("H264", r"(?i)h\.?264|avc|x264"),
-)
-
-
-def _version_labels(original):
-    """从原文件名提取「版本标记」（HDR/DV/多音轨/来源/清晰度/编码），用于区分同一集的多个版本。"""
-    stem = os.path.splitext(str(original or ""))[0]
-    labels = []
-    for label, pattern in _VERSION_TAGS:
-        if re.search(pattern, stem):
-            labels.append(label)
-    if "HDR10+" in labels and "HDR" in labels:
-        labels.remove("HDR")
-    m = re.search(r"(?i)(\d)\s*audios?", stem)
-    if m:
-        labels.append("%sAudios" % m.group(1))
-    return labels
-
-
-def _disambiguate_same_target(group):
-    """同一目录里多个视频将变成同名文件：用「各版本之间不同的标记」补后缀区分；
-    区分不出来才返回 False（交给人工）。成功时就地改写 new_name，并留下说明。"""
-    per = [_version_labels(p.get("original")) for p in group]
-    common = set(per[0])
-    for labels in per[1:]:
-        common &= set(labels)
-    suffixes = []
-    for labels in per:
-        diff = [x for x in labels if x not in common]
-        suffixes.append(" ".join(diff))
-    # 每个版本都要有非空且互不相同的后缀，否则无法区分
-    if any(not x for x in suffixes) and len([x for x in suffixes if not x]) > 1:
-        return False
-    if len(set(suffixes)) != len(suffixes):
-        return False
-    for p, suf in zip(group, suffixes):
-        if not suf:
-            continue  # 只有一个「基础版」可以保持原样，其余版本带后缀
-        stem, ext = os.path.splitext(p["new_name"])
-        tm = re.search(r"\s*\[tmdbid-\d+\]$", stem)
-        tail = tm.group(0) if tm else ""
-        base = stem[:len(stem) - len(tail)] if tail else stem
-        p["new_name"] = _safe_media_name("%s [%s]%s" % (base.rstrip(), suf, tail)) + ext
-        p["soft_note"] = "；".join(x for x in (p.get("soft_note"), "同集有多个版本，已在文件名加 [%s] 以区分" % suf) if x)
-        p["version_suffix"] = suf
-    return True
 
 def _norm_title(text):
     text = str(text or "").casefold()
@@ -3709,14 +3652,9 @@ def build_tmdb_proposals(params):
             target_groups.setdefault(key, []).append(proposal)
     for same_target in target_groups.values():
         if len(same_target) > 1:
-            if _disambiguate_same_target(same_target):
-                # 加后缀后仍可能与同目录别的文件重名（极少见），再查一遍
-                names = [p["new_name"].casefold() for p in same_target]
-                if len(set(names)) == len(names):
-                    continue
             for proposal in same_target:
                 proposal["status"] = "error"
-                proposal["error"] = "同一目录有多个视频将变成同名文件，且无法从文件名区分版本，请分别处理或手动修改"
+                proposal["error"] = "同一目录有多个视频将变成同名文件，请分别处理或手动修改"
                 proposal["low_confidence"] = True
     source_by_fid = {str((x or {}).get("fid") or ""): x for x in files if isinstance(x, dict)}
     for proposal in proposals:

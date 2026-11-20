@@ -79,21 +79,21 @@ check("S01E104（已知 99 + 5 内）放行", r["items"][0]["status"] == "ready"
 r = run(["大主宰 (2023) - S01E105 - 2160p.WEB-DL.mkv"])
 check("S01E105（超出 +5）转人工", r["items"][0]["status"] == "error")
 
-# 4) 同集两个版本：以前判冲突，现在自动加后缀
+# 4) 同集两个版本：恢复为转人工，不自动加后缀
 r = run(["大主宰 (2023) - S01E99 - 2160p.WEB-DL.H265.DDP 5.1.mkv",
          "大主宰 (2023) - S01E99 - 2160p.WEB-DL HDR.H265.DDP 5.1 2Audios.mkv"])
 a, b = r["items"]
-check("两个版本都是 ready", a["status"] == "ready" and b["status"] == "ready", (a["status"], b["status"], a.get("error"), b.get("error")))
-check("新文件名不同", a["new_name"] != b["new_name"], (a["new_name"], b["new_name"]))
-check("HDR 版带后缀", "[HDR 2Audios]" in b["new_name"], b["new_name"])
-check("两者都没被标低可信", not a["low_confidence"] and not b["low_confidence"])
+check("同集多版本：两个都转人工", a["status"] == "error" and b["status"] == "error", (a["status"], b["status"]))
+check("报错是重名提示", "同名文件" in a["error"], a["error"])
+check("不改文件名、不加后缀", a["new_name"] == "" or "[HDR" not in a.get("new_name", ""))
+check("标为低可信", a["low_confidence"] and b["low_confidence"])
 
-# 5) 缺集 + 多版本同时出现（故障包里 E100 的真实情况）
+# 5) 缺集 + 多版本同时出现（故障包里 E100 的真实情况）：缺集放行，但多版本照旧转人工
 r = run(["大主宰 (2023) - S01E100 - 2160p.WEB-DL.H265.DDP 5.1.mkv",
          "大主宰 (2023) - S01E100 - 2160p.WEB-DL HDR.H265.DDP 5.1 2Audios.mkv"])
-a, b = r["items"]
-check("E100 双版本都放行且不重名", a["status"] == "ready" and b["status"] == "ready" and a["new_name"] != b["new_name"], (a["status"], b["status"], a["new_name"], b["new_name"]))
-check("E100 双版本都用通用集名", "第 100 集" in a["new_name"] and "第 100 集" in b["new_name"])
+check("E100 双版本：转人工", all(i["status"] == "error" and "同名文件" in i["error"] for i in r["items"]), [(i["status"], i.get("error")) for i in r["items"]])
+r = run(["大主宰 (2023) - S01E100 - 2160p.WEB-DL.H265.DDP 5.1.mkv"])
+check("E100 单版本：仍放行", r["items"][0]["status"] == "ready" and "第 100 集" in r["items"][0]["new_name"])
 
 # 6) 仙逆 167 集：TMDB 有数据，应正常
 r = run(["仙逆 (2023) - S01E167 - 2160p.WEB-DL.H265.DDP 2.0.mkv"])
