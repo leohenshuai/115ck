@@ -774,6 +774,9 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
     self.loaded = YES;
     [self.watchdog invalidate];
     CKLog(@"web: page loaded");
+    /* 原生层再兜底：关掉双指缩放手势，并把缩放比例锁回 1（页面 meta 已禁缩放，这里防系统例外） */
+    webView.scrollView.pinchGestureRecognizer.enabled = NO;
+    [webView.scrollView setZoomScale:1.0 animated:NO];
     [self hideSplash];
 }
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {

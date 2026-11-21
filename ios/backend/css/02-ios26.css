@@ -19,7 +19,9 @@ body{ background:transparent; min-height:100vh; min-height:100dvh;
   -webkit-font-smoothing:antialiased;
   padding:max(12px,env(safe-area-inset-top)) 12px calc(112px + env(safe-area-inset-bottom)); }
 ::selection{ background:rgba(79,155,255,.35); }
-button,.tab-btn{ touch-action:manipulation; }
+/* 禁止双击放大与双指缩放：整页只允许滚动和点按 */
+html,body{ touch-action:pan-x pan-y; }
+button,.tab-btn,a,label,summary,input,select,textarea{ touch-action:manipulation; }
 
 /* 卡片:半透明渐变 + 内高光,不加模糊(省性能) */
 .card{ background:linear-gradient(180deg,var(--g-fill),var(--g-fill-2));
