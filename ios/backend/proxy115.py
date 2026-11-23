@@ -302,10 +302,65 @@ def _swallow(area, exc):
         pass
 
 
-def _organizer_db():
-    """持久化增量索引、TMDB/目录缓存和任务断点。"""
-    db = sqlite3.connect(ORGANIZER_DB_FILE, timeout=10)
+_DB_SCHEMA_READY = set()
+_DB_SCHEMA_LOCK = threading.Lock()
+_DB_SCHEMA_VERSION = 1
+
+
+class _ClosingConnection:
+    """sqlite3 连接的关闭包装：with 退出时先提交/回滚（保持 Connection
+    上下文管理器原有的事务语义），再真正 close，避免连接靠 GC 回收、
+    在长驻多线程进程里造成文件句柄滞留。"""
+
+    def __init__(self, db):
+        self._db = db
+
+    def __enter__(self):
+        return self._db
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self._db.commit()
+            else:
+                self._db.rollback()
+        finally:
+            self._db.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+def _open_db(path):
+    db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    return db
+
+
+def _organizer_db():
+    """持久化增量索引、TMDB/目录缓存和任务断点。
+
+    建表/迁移只在每个库文件首次打开时执行一次（PRAGMA user_version 做
+    版本标记）；返回的连接由 _ClosingConnection 保证 with 退出时关闭，
+    并已开启 WAL + synchronous=NORMAL。
+    """
+    db = _open_db(ORGANIZER_DB_FILE)
+    if ORGANIZER_DB_FILE not in _DB_SCHEMA_READY:
+        with _DB_SCHEMA_LOCK:
+            if ORGANIZER_DB_FILE not in _DB_SCHEMA_READY:
+                if db.execute("PRAGMA user_version").fetchone()[0] < _DB_SCHEMA_VERSION:
+                    _init_organizer_schema(db)
+                    db.execute("PRAGMA user_version = %d" % _DB_SCHEMA_VERSION)
+                db.commit()
+                _DB_SCHEMA_READY.add(ORGANIZER_DB_FILE)
+    return _ClosingConnection(db)
+
+
+def _init_organizer_schema(db):
+    """建表/迁移（原 _organizer_db 函数体），只在首次打开库时执行一次。"""
     db.execute("""CREATE TABLE IF NOT EXISTS file_index(
         fid TEXT PRIMARY KEY, signature TEXT NOT NULL, status TEXT NOT NULL,
         source_cid TEXT DEFAULT '', updated_at REAL NOT NULL)""")
@@ -356,7 +411,6 @@ def _organizer_db():
         pending_size INTEGER, stable_rounds INTEGER NOT NULL DEFAULT 0,
         updated_at REAL NOT NULL)""")
     db.commit()
-    return db
 
 
 def _stable_json(value):
@@ -1585,8 +1639,21 @@ def _auto_retry_network_failures(config, result):
 
 
 def _notify_db():
-    db = sqlite3.connect(NOTIFY_DB_FILE, timeout=10)
-    db.row_factory = sqlite3.Row
+    """通知中心与任务运行记录。建表/迁移一次性化与连接关闭同 _organizer_db。"""
+    db = _open_db(NOTIFY_DB_FILE)
+    if NOTIFY_DB_FILE not in _DB_SCHEMA_READY:
+        with _DB_SCHEMA_LOCK:
+            if NOTIFY_DB_FILE not in _DB_SCHEMA_READY:
+                if db.execute("PRAGMA user_version").fetchone()[0] < _DB_SCHEMA_VERSION:
+                    _init_notify_schema(db)
+                    db.execute("PRAGMA user_version = %d" % _DB_SCHEMA_VERSION)
+                db.commit()
+                _DB_SCHEMA_READY.add(NOTIFY_DB_FILE)
+    return _ClosingConnection(db)
+
+
+def _init_notify_schema(db):
+    """建表/迁移（原 _notify_db 函数体），只在首次打开库时执行一次。"""
     db.execute("""CREATE TABLE IF NOT EXISTS notices (
         id TEXT PRIMARY KEY, created_at REAL NOT NULL, updated_at REAL NOT NULL,
         event_type TEXT NOT NULL, level TEXT NOT NULL, title TEXT NOT NULL,
@@ -1607,7 +1674,6 @@ def _notify_db():
     db.execute("CREATE TABLE IF NOT EXISTS notify_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_notices_due ON notices(status,next_retry_at)")
     db.commit()
-    return db
 
 
 def _load_notify_config():
@@ -7841,6 +7907,11 @@ if __name__ == "__main__":
     except OSError:
         pass
     # 候补端口构造失败时会触发清理；成功绑定后再重置本次运行的停止标志。
+    # SQLite 建表/迁移在启动时一次性完成（P1-3），运行期调用不再重复付 DDL 成本。
+    with _organizer_db():
+        pass
+    with _notify_db():
+        pass
     SERVER_STOPPING.clear()
     NOTIFY_STOP.clear()
     DIR_WATCH_STOP.clear()
