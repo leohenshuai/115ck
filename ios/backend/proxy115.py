@@ -7831,6 +7831,15 @@ if __name__ == "__main__":
         ALLOWED_ORIGINS.clear()
         ALLOWED_ORIGINS.update(_build_allowed_origins(actual_port))
         print(f"端口 {PORT} 被占用，已自动改用 {actual_port}")
+    # 端口协商（P1-5）：把实际绑定端口写到数据目录，壳探活先读这个文件，
+    # 避免后端在候补端口正常运行、壳却只探默认端口误报“启动失败”。
+    try:
+        _port_tmp = os.path.join(BASE_DIR, "actual_port.txt.tmp")
+        with open(_port_tmp, "w", encoding="utf-8") as _pf:
+            _pf.write(str(actual_port))
+        os.replace(_port_tmp, os.path.join(BASE_DIR, "actual_port.txt"))
+    except OSError:
+        pass
     # 候补端口构造失败时会触发清理；成功绑定后再重置本次运行的停止标志。
     SERVER_STOPPING.clear()
     NOTIFY_STOP.clear()
@@ -7858,5 +7867,9 @@ if __name__ == "__main__":
         NOTIFY_STOP.set()
         NOTIFY_WAKE.set()
         DIR_WATCH_STOP.set()
+        try:
+            os.remove(os.path.join(BASE_DIR, "actual_port.txt"))
+        except OSError:
+            pass
         server.server_close()
         print("后端已关闭，端口已释放")

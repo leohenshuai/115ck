@@ -20,6 +20,17 @@
 
 static NSString *gWork;
 static const int kPort = 8090;
+/* 实际后端端口：后端可能因 8090 被占用而候补到 8091-8109（见后端 PORT_FALLBACK_RANGE）。
+   探活时先读后端写下的 actual_port.txt，读不到再逐个端口用 CKProof 验明身份后选定。 */
+static int gBackendPort = 8090;
+
+static int CKPortFromFile(void) {
+    if (!gWork) return 0;
+    NSString *p = [gWork stringByAppendingPathComponent:@"actual_port.txt"];
+    NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+    int v = txt.intValue;
+    return (v >= 8090 && v <= 8109) ? v : 0;
+}
 
 static void CKLog(NSString *s) {
     NSString *p = [gWork stringByAppendingPathComponent:@"embedded_boot.log"];
@@ -41,13 +52,13 @@ static void SyncBackend(void) {
     }
 }
 
-static BOOL PortOpen(void) {
+static BOOL PortOpenOn(int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return NO;
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
-    a.sin_port = htons(kPort);
+    a.sin_port = htons(port);
     a.sin_addr.s_addr = inet_addr("127.0.0.1");
     int r = connect(s, (struct sockaddr *)&a, sizeof a);
     close(s);
@@ -214,7 +225,7 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
     WKSecurityOrigin *o = f.securityOrigin;
     NSString *h = o.host.lowercaseString;
     BOOL ok = gPageVerified && f.isMainFrame && [o.protocol isEqualToString:@"http"] &&
-              ([h isEqualToString:@"127.0.0.1"] || [h isEqualToString:@"localhost"]) && o.port == kPort;
+              ([h isEqualToString:@"127.0.0.1"] || [h isEqualToString:@"localhost"]) && o.port == gBackendPort;
     if (!ok) CKLog([NSString stringWithFormat:@"bridge: rejected %@ from %@://%@:%ld main=%d verified=%d",
                     m.name, o.protocol, o.host, (long)o.port, f.isMainFrame, gPageVerified]);
     return ok;
@@ -713,18 +724,28 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
         self.probing = NO;
         NSString *m;
         if (self.badProof) m = @"后端身份校验失败（口令不匹配）。\n请重启 App；仍然如此请点「查看日志」。";
-        else if (self.foreign) m = @"端口 8090 被其他 App 占用\n（如 ios-mcp），115CK 无法接管。\n请先关闭占用它的服务，再点「重试」。";
+        else if (self.foreign) m = @"后端端口被其他 App 占用\n（如 ios-mcp），115CK 无法接管。\n请先关闭占用它的服务，再点「重试」。";
         else m = @"服务未能在 20 秒内启动。\n可点「查看日志」，或重启 App。";
         [self showSplash:m level:2 buttons:YES];
         CKLog([NSString stringWithFormat:@"probe: gave up (foreign=%d badProof=%d)", self.foreign, self.badProof]);
         return;
     }
-    if (self.probing || !PortOpen()) return;
-    /* 端口通 ≠ 115CK 起来了：别的 App（实测 ios-mcp）也可能监听 8090。
-       请求带随机 nonce，只认后端用本次启动口令算出的 HMAC 证明，别人抄头也伪造不了。 */
+    if (self.probing) return;
+    /* 端口协商（P1-5）：先读后端写下的 actual_port.txt；没有就按 8090-8109
+       逐个找开放端口。端口通 ≠ 115CK 起来了（别的 App 也可能监听同一端口），
+       最终都靠下面的 CKProof 验明身份，不会误连别的 App。 */
+    int filePort = CKPortFromFile();
+    if (filePort) gBackendPort = filePort;
+    if (!PortOpenOn(gBackendPort)) {
+        if (filePort) return; /* 文件说就是这个端口，只是还没起来 */
+        int found = 0;
+        for (int cand = 8090; cand <= 8109; cand++) if (PortOpenOn(cand)) { found = cand; break; }
+        if (!found) return;
+        gBackendPort = found;
+    }
     self.probing = YES;
     NSString *pn = CKRandHex(16);
-    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/manifest.webmanifest", kPort]]];
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/manifest.webmanifest", gBackendPort]]];
     rq.HTTPMethod = @"HEAD";
     rq.timeoutInterval = 2;
     rq.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
@@ -745,8 +766,8 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
                 self.badProof = YES;
             } else if (r && !self.foreign) {
                 self.foreign = YES;
-                CKLog(@"probe: 8090 answered by another app (no X-115CK), waiting");
-                [self setStatus:@"检测到其他 App 占用 8090，等待接管…" level:1];
+                CKLog([NSString stringWithFormat:@"probe: %d answered by another app (no X-115CK), waiting", gBackendPort]);
+                [self setStatus:[NSString stringWithFormat:@"检测到其他 App 占用 %d，等待接管…", gBackendPort] level:1];
             }
         });
     }] resume];
@@ -773,7 +794,9 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
     return rq;
 }
 - (NSURLRequest *)homeReq {
-    return [self reqForURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", kPort]]];
+    int fp = CKPortFromFile();
+    if (fp) gBackendPort = fp;
+    return [self reqForURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", gBackendPort]]];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     CKLog(@"web: content process terminated -> reload");
