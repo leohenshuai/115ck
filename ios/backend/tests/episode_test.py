@@ -1,5 +1,5 @@
 import sys, json, os, tempfile
-sys.path.insert(0, '/var/minis/shared/115ck-ios-repo-ai/ios/backend')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # backend 目录（原写死作者本机路径，CI 无法运行）
 import proxy115 as p
 fails = []
 def check(name, cond, extra=''):

@@ -1,6 +1,6 @@
 import hashlib, hmac, os, subprocess, sys, time, urllib.request, urllib.error, socket, threading
 
-BACK = '/var/minis/shared/115ck-ios-repo-ai/ios/backend'
+BACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # backend 目录（原写死作者本机路径，CI 无法运行）
 TOKEN = 'a1b2c3d4' * 8
 PORT = 18095
 env = dict(os.environ, CK115_BOOT_TOKEN=TOKEN)

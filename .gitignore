@@ -1,7 +1,17 @@
 __pycache__/
 *.db
+*.db-wal
+*.db-shm
 *.jsonl
 notify_config.json
 auto_job_config.json
 undo_log.json
 *.tmp
+# 含 cookie/令牌的后端配置与运行时文件（报告 P1-6）：一律不进仓库
+ai_config.json
+media_hook_config.json
+watch_job_config.json
+*_config.json
+*.log
+.vault.key
+actual_port.txt
