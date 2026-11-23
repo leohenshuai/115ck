@@ -358,12 +358,30 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
                            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly };
     OSStatus as = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
     if (as == errSecSuccess) { if (store) *store = @"keychain"; return key; }
+    /* 不再回退明文文件存储：旧版本在 Keychain 失败时把原始密钥写进文件共享
+       可见目录的 .vault.key，拿到该文件即可离线解开全部 CK，保险库形同虚设。
+       现在只做一件事：若存在旧版遗留的 .vault.key，尝试把它一次性迁移进
+       Keychain 并删除明文文件；迁移也失败就报错+记日志，绝不再写明文。 */
     NSString *fp = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"115ck"] stringByAppendingPathComponent:@".vault.key"];
     NSData *old = [NSData dataWithContentsOfFile:fp];
-    if (old.length == 32) { if (store) *store = @"file"; return old; }
-    [key writeToFile:fp options:NSDataWritingAtomic error:nil];
-    if (store) *store = @"file";
-    return key;
+    if (old.length == 32) {
+        NSDictionary *migrate = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                                   (__bridge id)kSecAttrService: svc,
+                                   (__bridge id)kSecAttrAccount: acc,
+                                   (__bridge id)kSecValueData: old,
+                                   (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly };
+        OSStatus ms = SecItemAdd((__bridge CFDictionaryRef)migrate, NULL);
+        if (ms == errSecSuccess || ms == errSecDuplicateItem) {
+            [NSFileManager.defaultManager removeItemAtPath:fp error:nil];
+            CKLog(@"vault: migrated legacy .vault.key into Keychain and removed plaintext file");
+            if (store) *store = @"keychain";
+            return old;
+        }
+        CKLog([NSString stringWithFormat:@"vault: legacy .vault.key migration failed status=%d", (int)ms]);
+    }
+    CKLog([NSString stringWithFormat:@"vault: SecItemAdd failed status=%d, plaintext fallback removed", (int)as]);
+    if (store) *store = @"keychain-error";
+    return nil;
 }
 
 - (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m replyHandler:(void (^)(id, NSString *))reply {

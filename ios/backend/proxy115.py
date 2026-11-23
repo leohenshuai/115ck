@@ -128,6 +128,21 @@ NOTIFY_DB_FILE = os.path.join(BASE_DIR, "notify_center.db")
 AUTO_CONFIG_FILE = os.path.join(BASE_DIR, "auto_job_config.json")
 WATCH_CONFIG_FILE = os.path.join(BASE_DIR, "watch_job_config.json")
 ORGANIZER_DB_FILE = os.path.join(BASE_DIR, "organizer_engine.db")
+
+def save_secret_config(path, data):
+    """含 cookie/令牌的配置统一落盘口：临时文件写入 + chmod 0600 + 原子替换。
+
+    说明：当前仍是明文 JSON，0600 只降低同机其它进程顺手读取的风险；
+    完整加密存储需要壳侧提供加解密桥，列为后续项，不在此自造不安全的“加密”。
+    """
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
 ORGANIZER_LOCK = threading.RLock()
 DIR_CACHE_LOCAL = threading.local()
 NOTIFY_LOCK = threading.RLock()
@@ -1627,14 +1642,7 @@ def _save_notify_config(config):
                 allowed[key] = current[key]
             else:
                 allowed.pop(key, None)
-    tmp = NOTIFY_CONFIG_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(allowed, f, ensure_ascii=False, indent=2)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, NOTIFY_CONFIG_FILE)
+    save_secret_config(NOTIFY_CONFIG_FILE, allowed)
     return allowed
 
 
@@ -2918,14 +2926,7 @@ def _save_ai_config(config):
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("AI 接口地址必须是 http/https 完整网址")
-    tmp = AI_CONFIG_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(saved, f, ensure_ascii=False)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, AI_CONFIG_FILE)
+    save_secret_config(AI_CONFIG_FILE, saved)
     return saved
 
 
@@ -4103,10 +4104,7 @@ def _save_media_hook_config(config):
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("媒体库刷新地址必须是 http/https 完整网址")
-    tmp = MEDIA_HOOK_CONFIG_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(saved, f, ensure_ascii=False)
-    os.replace(tmp, MEDIA_HOOK_CONFIG_FILE)
+    save_secret_config(MEDIA_HOOK_CONFIG_FILE, saved)
     return saved
 
 
@@ -6367,18 +6365,11 @@ def _validate_auto_config(params):
 def _persist_auto_job(enabled, config=None, next_run=None):
     data = {"enabled": bool(enabled), "config": config if enabled else None,
             "next_run": float(next_run or 0) if enabled else None, "saved_at": time.time()}
-    tmp = AUTO_CONFIG_FILE + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, AUTO_CONFIG_FILE)
+        save_secret_config(AUTO_CONFIG_FILE, data)
     except OSError:
         try:
-            os.remove(tmp)
+            os.remove(AUTO_CONFIG_FILE + ".tmp")
         except OSError:
             pass
 
@@ -6406,18 +6397,11 @@ def _persist_watch_job(enabled, config=None):
     """目录体积监听自己的持久化，跟定时任务（_persist_auto_job）各存各的文件，
     互不覆盖，这样关掉定时任务不会连带把监听配置也清空。"""
     data = {"enabled": bool(enabled), "config": config if enabled else None, "saved_at": time.time()}
-    tmp = WATCH_CONFIG_FILE + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, WATCH_CONFIG_FILE)
+        save_secret_config(WATCH_CONFIG_FILE, data)
     except OSError:
         try:
-            os.remove(tmp)
+            os.remove(WATCH_CONFIG_FILE + ".tmp")
         except OSError:
             pass
 
