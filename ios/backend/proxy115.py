@@ -94,8 +94,8 @@ MAX_POST_BODY = 2 * 1024 * 1024
 # 文件列表上游地址（默认官方；可用环境变量覆盖，便于本地 mock 端到端测试）
 FILES_API_URL = os.environ.get("P115_FILES_API_URL", "https://webapi.115.com/files")
 TMDB_API_URL = os.environ.get("TMDB_API_URL", "https://api.themoviedb.org/3")
-DEFAULT_TMDB_TOKEN = "435b658075647e60f05a7b4a1ed8a39d"
-DEFAULT_WXPUSHER_SPT = "SPT_WpVE8bOH8u6877aPEV7FrNdwXe49"
+DEFAULT_TMDB_TOKEN = ""  # 不再内置：请在设置页填写自己的 TMDB API Key
+DEFAULT_WXPUSHER_SPT = ""  # 不再内置：请在设置页填写自己的 WxPusher SPT
 
 VIDEO_EXTS = {
     ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".flv",
@@ -1602,8 +1602,7 @@ def _load_notify_config():
         data = data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         data = {}
-    # 内置 SPT 作为默认值；本机保存的有效配置仍可覆盖其它通知设置。
-    data.setdefault("spt", DEFAULT_WXPUSHER_SPT)
+    # 不再内置任何凭据：spt 未在设置页填写时保持缺省，通知发送会提示未配置。
     return data
 
 
@@ -3148,6 +3147,8 @@ def _ai_run_test(cfg, samples, token, language):
 
 def build_tmdb_proposals(params):
     token = str(params.get("tmdb_token") or DEFAULT_TMDB_TOKEN).strip()
+    if not token:
+        raise ValueError("未配置 TMDB API Key，请先在设置页填写")
     language = str(params.get("language") or "zh-CN").strip()
     if not re.fullmatch(r"[a-z]{2}(?:-[A-Z]{2})?", language):
         raise ValueError("无效的 TMDB 语言代码")

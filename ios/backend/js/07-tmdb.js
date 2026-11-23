@@ -87,15 +87,10 @@
   var notifyRecordSeen = {};
   var VIDEO_RE = /\.(?:mkv|mp4|avi|mov|m4v|wmv|flv|ts|m2ts|mpg|mpeg|webm|rmvb|rm|vob|strm|iso)$/i;
   var PREFS_KEY = "tmdb_rename_prefs_v1";
-  var BUILTIN_TMDB_TOKEN = "435b658075647e60f05a7b4a1ed8a39d";
 
   function tmdbTokenValue() {
-    var value = tokenEl.value.trim();
-    if (!value) {
-      value = BUILTIN_TMDB_TOKEN;
-      tokenEl.value = value;
-    }
-    return value;
+    // 不再内置 TMDB Key：未填写时返回空，由调用方提示去设置页填写。
+    return tokenEl.value.trim();
   }
 
   function phoneTimeContext() {
