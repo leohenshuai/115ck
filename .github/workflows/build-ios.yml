@@ -21,7 +21,7 @@ jobs:
         working-directory: ios/backend
         run: |
           set -e
-          for t in tests/smoke_test.py tests/handshake_test.py tests/episode_test.py tests/folder_memory_test.py tests/retry_test.py; do
+          for t in tests/smoke_test.py tests/handshake_test.py tests/episode_test.py tests/folder_memory_test.py tests/retry_test.py tests/native_safety_test.py tests/test_storage_safety.py tests/test_secret_scan.py; do
             echo "== $t"
             python3 "$t"
           done
