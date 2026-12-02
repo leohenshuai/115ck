@@ -29,6 +29,7 @@ import secrets
 import socket
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -129,20 +130,46 @@ AUTO_CONFIG_FILE = os.path.join(BASE_DIR, "auto_job_config.json")
 WATCH_CONFIG_FILE = os.path.join(BASE_DIR, "watch_job_config.json")
 ORGANIZER_DB_FILE = os.path.join(BASE_DIR, "organizer_engine.db")
 
+_SECRET_CONFIG_LOCKS = {}
+_SECRET_CONFIG_LOCKS_LOCK = threading.Lock()
+
+
+def _secret_config_lock(path):
+    """同进程每路径可重入锁，可供局部 load -> save 入口覆盖整个读改写过程。"""
+    lock_key = os.path.realpath(os.fspath(path))
+    with _SECRET_CONFIG_LOCKS_LOCK:
+        if lock_key not in _SECRET_CONFIG_LOCKS:
+            _SECRET_CONFIG_LOCKS[lock_key] = threading.RLock()
+        return _SECRET_CONFIG_LOCKS[lock_key]
+
+
 def save_secret_config(path, data):
-    """含 cookie/令牌的配置统一落盘口：临时文件写入 + chmod 0600 + 原子替换。
+    """含 cookie/令牌的配置统一落盘口：每路径锁 + 独立 0600 临时文件 + 原子替换。
 
     说明：当前仍是明文 JSON，0600 只降低同机其它进程顺手读取的风险；
     完整加密存储需要壳侧提供加解密桥，列为后续项，不在此自造不安全的“加密”。
     """
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+    path = os.path.abspath(os.fspath(path))
+    with _secret_config_lock(path):
+        tmp = None
+        try:
+            # NamedTemporaryFile 创建时即为 0600，且与目标同目录以保证原子替换。
+            with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                    prefix="." + os.path.basename(path) + ".", suffix=".tmp",
+                    delete=False) as f:
+                tmp = f.name
+                json.dump(data, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            # 只清理本次创建的文件，绝不碰旧版固定 path.tmp 或其它写入者。
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 ORGANIZER_LOCK = threading.RLock()
 DIR_CACHE_LOCAL = threading.local()
 NOTIFY_LOCK = threading.RLock()
@@ -302,7 +329,6 @@ def _swallow(area, exc):
         pass
 
 
-_DB_SCHEMA_READY = set()
 _DB_SCHEMA_LOCK = threading.Lock()
 _DB_SCHEMA_VERSION = 1
 
@@ -334,29 +360,42 @@ class _ClosingConnection:
 
 def _open_db(path):
     db = sqlite3.connect(path, timeout=10)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")
+    try:
+        db.row_factory = sqlite3.Row
+        # 新库启用 WAL 也会抢写锁，必须与其它连接建表串行，不能留在锁外。
+        with _DB_SCHEMA_LOCK:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+    except BaseException:
+        db.close()
+        raise
     return db
+
+
+def _schema_db(path, init_schema):
+    """每个连接检查文件自身版本；同路径删库重建也必须重新建表。"""
+    db = _open_db(path)
+    try:
+        if db.execute("PRAGMA user_version").fetchone()[0] < _DB_SCHEMA_VERSION:
+            with _DB_SCHEMA_LOCK:
+                # 等锁期间其它连接可能已完成初始化，在锁内再次确认。
+                if db.execute("PRAGMA user_version").fetchone()[0] < _DB_SCHEMA_VERSION:
+                    init_schema(db)
+                    db.execute("PRAGMA user_version = %d" % _DB_SCHEMA_VERSION)
+                    db.commit()
+    except BaseException:
+        db.close()
+        raise
+    return _ClosingConnection(db)
 
 
 def _organizer_db():
     """持久化增量索引、TMDB/目录缓存和任务断点。
 
-    建表/迁移只在每个库文件首次打开时执行一次（PRAGMA user_version 做
-    版本标记）；返回的连接由 _ClosingConnection 保证 with 退出时关闭，
-    并已开启 WAL + synchronous=NORMAL。
+    每连接读取 PRAGMA user_version，只对未初始化的库加锁建表；
+    _ClosingConnection 保证提交/回滚后关闭，保留 WAL + synchronous=NORMAL。
     """
-    db = _open_db(ORGANIZER_DB_FILE)
-    if ORGANIZER_DB_FILE not in _DB_SCHEMA_READY:
-        with _DB_SCHEMA_LOCK:
-            if ORGANIZER_DB_FILE not in _DB_SCHEMA_READY:
-                if db.execute("PRAGMA user_version").fetchone()[0] < _DB_SCHEMA_VERSION:
-                    _init_organizer_schema(db)
-                    db.execute("PRAGMA user_version = %d" % _DB_SCHEMA_VERSION)
-                db.commit()
-                _DB_SCHEMA_READY.add(ORGANIZER_DB_FILE)
-    return _ClosingConnection(db)
+    return _schema_db(ORGANIZER_DB_FILE, _init_organizer_schema)
 
 
 def _init_organizer_schema(db):
@@ -1639,17 +1678,8 @@ def _auto_retry_network_failures(config, result):
 
 
 def _notify_db():
-    """通知中心与任务运行记录。建表/迁移一次性化与连接关闭同 _organizer_db。"""
-    db = _open_db(NOTIFY_DB_FILE)
-    if NOTIFY_DB_FILE not in _DB_SCHEMA_READY:
-        with _DB_SCHEMA_LOCK:
-            if NOTIFY_DB_FILE not in _DB_SCHEMA_READY:
-                if db.execute("PRAGMA user_version").fetchone()[0] < _DB_SCHEMA_VERSION:
-                    _init_notify_schema(db)
-                    db.execute("PRAGMA user_version = %d" % _DB_SCHEMA_VERSION)
-                db.commit()
-                _DB_SCHEMA_READY.add(NOTIFY_DB_FILE)
-    return _ClosingConnection(db)
+    """通知中心与任务运行记录；每连接检查版本，事务与关闭语义同 _organizer_db。"""
+    return _schema_db(NOTIFY_DB_FILE, _init_notify_schema)
 
 
 def _init_notify_schema(db):
@@ -1688,6 +1718,11 @@ def _load_notify_config():
 
 
 def _save_notify_config(config):
+    with _secret_config_lock(NOTIFY_CONFIG_FILE):
+        return _save_notify_config_locked(config)
+
+
+def _save_notify_config_locked(config):
     allowed = {key: config.get(key) for key in (
         "enabled", "provider", "spt", "app_token", "uid", "webhook",
         "on_start", "on_progress", "on_success", "on_error", "on_attention",
@@ -2970,6 +3005,11 @@ def _load_ai_config():
 
 
 def _save_ai_config(config):
+    with _secret_config_lock(AI_CONFIG_FILE):
+        return _save_ai_config_locked(config)
+
+
+def _save_ai_config_locked(config):
     config = config if isinstance(config, dict) else {}
     current = _load_ai_config()
     saved = dict(current)
@@ -4147,6 +4187,11 @@ def _load_media_hook_config():
 
 
 def _save_media_hook_config(config):
+    with _secret_config_lock(MEDIA_HOOK_CONFIG_FILE):
+        return _save_media_hook_config_locked(config)
+
+
+def _save_media_hook_config_locked(config):
     config = config if isinstance(config, dict) else {}
     current = _load_media_hook_config()
     saved = dict(current)
@@ -6434,10 +6479,8 @@ def _persist_auto_job(enabled, config=None, next_run=None):
     try:
         save_secret_config(AUTO_CONFIG_FILE, data)
     except OSError:
-        try:
-            os.remove(AUTO_CONFIG_FILE + ".tmp")
-        except OSError:
-            pass
+        # save_secret_config 只负责清理自己创建的独立临时文件。
+        pass
 
 
 def _restore_auto_job():
@@ -6466,10 +6509,8 @@ def _persist_watch_job(enabled, config=None):
     try:
         save_secret_config(WATCH_CONFIG_FILE, data)
     except OSError:
-        try:
-            os.remove(WATCH_CONFIG_FILE + ".tmp")
-        except OSError:
-            pass
+        # save_secret_config 只负责清理自己创建的独立临时文件。
+        pass
 
 
 def _restore_watch_job():
@@ -7877,13 +7918,14 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     # 安全要求：必须只绑定 127.0.0.1（本机回环），严禁改为 0.0.0.0 或其它地址，
     # 否则局域网内任何设备都能访问本代理并调用 /api115/* 接口，CK 将暴露给网络。
-    # 端口占用时自动向后找空闲端口（最多 20 个），并同步更新来源白名单，
-    # 否则换端口后页面调 /api115/* 会被来源校验拒绝（403）。
+    # 嵌入模式必须保持固定 WebView origin，只绑定 PORT（默认 8090）；
+    # 独立命令行模式仍允许候补端口，并同步更新来源白名单。
     _load_persisted_diagnostics()
     _record_diagnostic("info", "startup", "后端已启动 v%d" % PROXY_VERSION)
     server = None
     actual_port = PORT
-    for candidate in range(PORT, PORT + PORT_FALLBACK_RANGE):
+    port_attempts = 1 if os.environ.get("CK115_EMBEDDED") else PORT_FALLBACK_RANGE
+    for candidate in range(PORT, PORT + port_attempts):
         try:
             server = LocalHTTPServer(("127.0.0.1", candidate), Handler)
             actual_port = candidate
@@ -7891,23 +7933,14 @@ if __name__ == "__main__":
         except OSError:
             continue
     if server is None:
-        print(f"端口 {PORT}~{PORT + PORT_FALLBACK_RANGE - 1} 全部被占用，请稍后再试")
+        print(f"端口 {PORT}~{PORT + port_attempts - 1} 全部被占用，请稍后再试")
         sys.exit(1)
     if actual_port != PORT:
         ALLOWED_ORIGINS.clear()
         ALLOWED_ORIGINS.update(_build_allowed_origins(actual_port))
         print(f"端口 {PORT} 被占用，已自动改用 {actual_port}")
-    # 端口协商（P1-5）：把实际绑定端口写到数据目录，壳探活先读这个文件，
-    # 避免后端在候补端口正常运行、壳却只探默认端口误报“启动失败”。
-    try:
-        _port_tmp = os.path.join(BASE_DIR, "actual_port.txt.tmp")
-        with open(_port_tmp, "w", encoding="utf-8") as _pf:
-            _pf.write(str(actual_port))
-        os.replace(_port_tmp, os.path.join(BASE_DIR, "actual_port.txt"))
-    except OSError:
-        pass
     # 候补端口构造失败时会触发清理；成功绑定后再重置本次运行的停止标志。
-    # SQLite 建表/迁移在启动时一次性完成（P1-3），运行期调用不再重复付 DDL 成本。
+    # SQLite 启动时完成初始化，运行期每连接仍检查版本以支持同路径重建。
     with _organizer_db():
         pass
     with _notify_db():
@@ -7938,9 +7971,5 @@ if __name__ == "__main__":
         NOTIFY_STOP.set()
         NOTIFY_WAKE.set()
         DIR_WATCH_STOP.set()
-        try:
-            os.remove(os.path.join(BASE_DIR, "actual_port.txt"))
-        except OSError:
-            pass
         server.server_close()
         print("后端已关闭，端口已释放")
