@@ -37,6 +37,11 @@ class NativeSourceGuards(unittest.TestCase):
         self.assertNotIn('gBackendPort', SOURCE)
         self.assertIn('o.port == kPort', SOURCE)
 
+    def test_bridge_checks_are_retained(self):
+        self.assertEqual(SOURCE.count('if (!CKTrustedMessage(m))'), 4)
+        self.assertIn('BOOL proof = CKProofOK(r, pn);', SOURCE)
+        self.assertIn('if (CKProofOK(hr, self.nonce))', SOURCE)
+
     def test_legacy_before_random(self):
         self.assertLess(METHOD.index('NSData *legacy ='), METHOD.index('SecRandomCopyBytes'))
         self.assertIn('st != errSecSuccess && st != errSecItemNotFound', METHOD)
