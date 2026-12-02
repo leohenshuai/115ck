@@ -20,17 +20,8 @@
 
 static NSString *gWork;
 static const int kPort = 8090;
-/* 实际后端端口：后端可能因 8090 被占用而候补到 8091-8109（见后端 PORT_FALLBACK_RANGE）。
-   探活时先读后端写下的 actual_port.txt，读不到再逐个端口用 CKProof 验明身份后选定。 */
-static int gBackendPort = 8090;
-
-static int CKPortFromFile(void) {
-    if (!gWork) return 0;
-    NSString *p = [gWork stringByAppendingPathComponent:@"actual_port.txt"];
-    NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
-    int v = txt.intValue;
-    return (v >= 8090 && v <= 8109) ? v : 0;
-}
+/* WebView 来源必须固定为 127.0.0.1:8090：localStorage 按来源隔离。
+   未实现密文迁移前不采用候补端口，也不读取遗留 actual_port.txt。 */
 
 static void CKLog(NSString *s) {
     NSString *p = [gWork stringByAppendingPathComponent:@"embedded_boot.log"];
@@ -225,7 +216,7 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
     WKSecurityOrigin *o = f.securityOrigin;
     NSString *h = o.host.lowercaseString;
     BOOL ok = gPageVerified && f.isMainFrame && [o.protocol isEqualToString:@"http"] &&
-              ([h isEqualToString:@"127.0.0.1"] || [h isEqualToString:@"localhost"]) && o.port == gBackendPort;
+              ([h isEqualToString:@"127.0.0.1"] || [h isEqualToString:@"localhost"]) && o.port == kPort;
     if (!ok) CKLog([NSString stringWithFormat:@"bridge: rejected %@ from %@://%@:%ld main=%d verified=%d",
                     m.name, o.protocol, o.host, (long)o.port, f.isMainFrame, gPageVerified]);
     return ok;
@@ -346,53 +337,84 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
 
 @implementation CKAuth
 + (NSData *)vaultKeyStore:(NSString **)store {
-    NSString *svc = @"com.leohenshuai.ck115.vault";
-    NSString *acc = @"aes-key-v1";
-    NSDictionary *q = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-                         (__bridge id)kSecAttrService: svc,
-                         (__bridge id)kSecAttrAccount: acc,
-                         (__bridge id)kSecReturnData: @YES,
-                         (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne };
-    CFTypeRef out = NULL;
-    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
-    if (st == errSecSuccess && out) {
-        if (store) *store = @"keychain";
-        return (__bridge_transfer NSData *)out;
-    }
-    uint8_t buf[32];
-    if (SecRandomCopyBytes(kSecRandomDefault, sizeof buf, buf) != errSecSuccess) return nil;
-    NSData *key = [NSData dataWithBytes:buf length:sizeof buf];
-    NSDictionary *add = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-                           (__bridge id)kSecAttrService: svc,
-                           (__bridge id)kSecAttrAccount: acc,
-                           (__bridge id)kSecValueData: key,
-                           (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly };
-    OSStatus as = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
-    if (as == errSecSuccess) { if (store) *store = @"keychain"; return key; }
-    /* 不再回退明文文件存储：旧版本在 Keychain 失败时把原始密钥写进文件共享
-       可见目录的 .vault.key，拿到该文件即可离线解开全部 CK，保险库形同虚设。
-       现在只做一件事：若存在旧版遗留的 .vault.key，尝试把它一次性迁移进
-       Keychain 并删除明文文件；迁移也失败就报错+记日志，绝不再写明文。 */
-    NSString *fp = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"115ck"] stringByAppendingPathComponent:@".vault.key"];
-    NSData *old = [NSData dataWithContentsOfFile:fp];
-    if (old.length == 32) {
-        NSDictionary *migrate = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+    @synchronized(self) {
+        if (store) *store = @"keychain-error";
+        NSString *svc = @"com.leohenshuai.ck115.vault";
+        NSString *acc = @"aes-key-v1";
+        NSDictionary *q = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                             (__bridge id)kSecAttrService: svc,
+                             (__bridge id)kSecAttrAccount: acc,
+                             (__bridge id)kSecReturnData: @YES,
+                             (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne };
+        NSData *(^readKey)(OSStatus *) = ^NSData *(OSStatus *status) {
+            CFTypeRef out = NULL;
+            *status = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+            if (*status != errSecSuccess) {
+                if (out) CFRelease(out);
+                return nil;
+            }
+            id value = out ? CFBridgingRelease(out) : nil;
+            return [value isKindOfClass:NSData.class] ? value : nil;
+        };
+        OSStatus st = errSecSuccess;
+        NSData *existing = readKey(&st);
+        // 权限/锁屏/临时错误不等于「无条目」，不得因此生成替代密钥。
+        if (st != errSecSuccess && st != errSecItemNotFound) {
+            CKLog([NSString stringWithFormat:@"vault: Keychain read unavailable status=%d; legacy file untouched", (int)st]);
+            return nil;
+        }
+        if (st == errSecSuccess && existing.length != 32) {
+            CKLog(@"vault: invalid Keychain key length; no overwrite");
+            return nil;
+        }
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *fp = [gWork stringByAppendingPathComponent:@".vault.key"];
+        BOOL hasLegacy = [fm fileExistsAtPath:fp];
+        NSData *legacy = hasLegacy ? [NSData dataWithContentsOfFile:fp] : nil;
+        if (hasLegacy && legacy.length != 32) {
+            CKLog(@"vault: legacy key unreadable or invalid; preserved");
+            return nil;
+        }
+        if (existing && legacy && ![existing isEqualToData:legacy]) {
+            CKLog(@"vault: Keychain and legacy key disagree; both preserved, recovery required");
+            return nil;
+        }
+        NSData *candidate = existing ?: legacy;
+        if (!candidate) {
+            uint8_t buf[32];
+            if (SecRandomCopyBytes(kSecRandomDefault, sizeof buf, buf) != errSecSuccess) return nil;
+            candidate = [NSData dataWithBytes:buf length:sizeof buf];
+        }
+        if (!existing) {
+            NSDictionary *add = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
                                    (__bridge id)kSecAttrService: svc,
                                    (__bridge id)kSecAttrAccount: acc,
-                                   (__bridge id)kSecValueData: old,
+                                   (__bridge id)kSecValueData: candidate,
                                    (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly };
-        OSStatus ms = SecItemAdd((__bridge CFDictionaryRef)migrate, NULL);
-        if (ms == errSecSuccess || ms == errSecDuplicateItem) {
-            [NSFileManager.defaultManager removeItemAtPath:fp error:nil];
-            CKLog(@"vault: migrated legacy .vault.key into Keychain and removed plaintext file");
-            if (store) *store = @"keychain";
-            return old;
+            OSStatus added = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+            if (added != errSecSuccess && added != errSecDuplicateItem) {
+                CKLog([NSString stringWithFormat:@"vault: persist key failed status=%d; legacy preserved", (int)added]);
+                return nil;
+            }
         }
-        CKLog([NSString stringWithFormat:@"vault: legacy .vault.key migration failed status=%d", (int)ms]);
+        // 包括 duplicate 在内都必须回读核对；duplicate 本身并不证明值相同。
+        OSStatus verifiedStatus = errSecSuccess;
+        NSData *verified = readKey(&verifiedStatus);
+        if (verifiedStatus != errSecSuccess || verified.length != 32 || ![verified isEqualToData:candidate]) {
+            CKLog(@"vault: key read-back mismatch/unavailable; legacy preserved");
+            return nil;
+        }
+        if (hasLegacy) {
+            NSError *removeError = nil;
+            if (![fm removeItemAtPath:fp error:&removeError]) {
+                CKLog(@"vault: key verified in Keychain; could not remove legacy file, retry next unlock");
+            } else {
+                CKLog(@"vault: legacy key migrated, read-back verified, legacy file removed");
+            }
+        }
+        if (store) *store = @"keychain";
+        return verified;
     }
-    CKLog([NSString stringWithFormat:@"vault: SecItemAdd failed status=%d, plaintext fallback removed", (int)as]);
-    if (store) *store = @"keychain-error";
-    return nil;
 }
 
 - (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m replyHandler:(void (^)(id, NSString *))reply {
@@ -724,28 +746,18 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
         self.probing = NO;
         NSString *m;
         if (self.badProof) m = @"后端身份校验失败（口令不匹配）。\n请重启 App；仍然如此请点「查看日志」。";
-        else if (self.foreign) m = @"后端端口被其他 App 占用\n（如 ios-mcp），115CK 无法接管。\n请先关闭占用它的服务，再点「重试」。";
+        else if (self.foreign) m = @"端口 8090 被其他 App 占用\n（如 ios-mcp），115CK 无法接管。\n请先关闭占用它的服务，再点「重试」。";
         else m = @"服务未能在 20 秒内启动。\n可点「查看日志」，或重启 App。";
         [self showSplash:m level:2 buttons:YES];
         CKLog([NSString stringWithFormat:@"probe: gave up (foreign=%d badProof=%d)", self.foreign, self.badProof]);
         return;
     }
     if (self.probing) return;
-    /* 端口协商（P1-5）：先读后端写下的 actual_port.txt；没有就按 8090-8109
-       逐个找开放端口。端口通 ≠ 115CK 起来了（别的 App 也可能监听同一端口），
-       最终都靠下面的 CKProof 验明身份，不会误连别的 App。 */
-    int filePort = CKPortFromFile();
-    if (filePort) gBackendPort = filePort;
-    if (!PortOpenOn(gBackendPort)) {
-        if (filePort) return; /* 文件说就是这个端口，只是还没起来 */
-        int found = 0;
-        for (int cand = 8090; cand <= 8109; cand++) if (PortOpenOn(cand)) { found = cand; break; }
-        if (!found) return;
-        gBackendPort = found;
-    }
+    // TCP 只用于快速判断端口是否开放；身份仍必须由后面的本次启动 HMAC 证明。
+    if (!PortOpenOn(kPort)) return;
     self.probing = YES;
     NSString *pn = CKRandHex(16);
-    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/manifest.webmanifest", gBackendPort]]];
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/manifest.webmanifest", kPort]]];
     rq.HTTPMethod = @"HEAD";
     rq.timeoutInterval = 2;
     rq.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
@@ -766,8 +778,8 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
                 self.badProof = YES;
             } else if (r && !self.foreign) {
                 self.foreign = YES;
-                CKLog([NSString stringWithFormat:@"probe: %d answered by another app (no X-115CK), waiting", gBackendPort]);
-                [self setStatus:[NSString stringWithFormat:@"检测到其他 App 占用 %d，等待接管…", gBackendPort] level:1];
+                CKLog([NSString stringWithFormat:@"probe: %d answered by another app (no X-115CK), waiting", kPort]);
+                [self setStatus:[NSString stringWithFormat:@"检测到其他 App 占用 %d，等待接管…", kPort] level:1];
             }
         });
     }] resume];
@@ -794,9 +806,7 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
     return rq;
 }
 - (NSURLRequest *)homeReq {
-    int fp = CKPortFromFile();
-    if (fp) gBackendPort = fp;
-    return [self reqForURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", gBackendPort]]];
+    return [self reqForURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", kPort]]];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     CKLog(@"web: content process terminated -> reload");
