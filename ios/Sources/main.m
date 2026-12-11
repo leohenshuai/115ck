@@ -6,6 +6,7 @@
 #import <Security/Security.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <QuartzCore/QuartzCore.h>
+#define PY_SSIZE_T_CLEAN
 #if __has_include(<Python/Python.h>)
 #import <Python/Python.h>
 #else
@@ -32,6 +33,88 @@ static void CKLog(NSString *s) {
     [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
     [h closeFile];
 }
+
+static BOOL CKPreparePrivateWorkDirectory(NSString *legacy) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:gWork withIntermediateDirectories:YES
+                          attributes:@{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication}
+                               error:&error]) return NO;
+
+    NSArray<NSString *> *files = @[@".vault.key", @"notify_config.json", @"media_hook_config.json",
+        @"auto_job_config.json", @"watch_job_config.json", @"ai_config.json", @"notify_center.db",
+        @"notify_center.db-wal", @"notify_center.db-shm", @"organizer_engine.db",
+        @"organizer_engine.db-wal", @"organizer_engine.db-shm", @"undo_log.json",
+        @"system_notify_queue.jsonl", @"diagnostic_events.jsonl", @"embedded_boot.log"];
+    for (NSString *name in files) {
+        NSString *oldPath = [legacy stringByAppendingPathComponent:name];
+        if (![fm fileExistsAtPath:oldPath]) continue;
+        NSString *newPath = [gWork stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:newPath] || ![fm moveItemAtPath:oldPath toPath:newPath error:&error]) {
+            NSLog(@"115CK private storage migration failed: %@", name);
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static NSMutableDictionary *CKConfigKeychainQuery(NSString *account) {
+    return [@{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+              (__bridge id)kSecAttrService: @"com.leohenshuai.ck115.backend-config.v1",
+              (__bridge id)kSecAttrAccount: account} mutableCopy];
+}
+
+static PyObject *CKConfigRead(PyObject *self, PyObject *args) {
+    const char *account;
+    if (!PyArg_ParseTuple(args, "s", &account)) return NULL;
+    @autoreleasepool {
+        NSMutableDictionary *query = CKConfigKeychainQuery([NSString stringWithUTF8String:account]);
+        query[(__bridge id)kSecReturnData] = @YES;
+        CFTypeRef item = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &item);
+        if (status == errSecItemNotFound) Py_RETURN_NONE;
+        NSData *data = CFBridgingRelease(item);
+        if (status != errSecSuccess || ![data isKindOfClass:NSData.class]) {
+            PyErr_Format(PyExc_RuntimeError, "Keychain config read failed (%d)", (int)status);
+            return NULL;
+        }
+        return PyBytes_FromStringAndSize(data.bytes, (Py_ssize_t)data.length);
+    }
+}
+
+static PyObject *CKConfigWrite(PyObject *self, PyObject *args) {
+    const char *account, *bytes;
+    Py_ssize_t length;
+    if (!PyArg_ParseTuple(args, "sy#", &account, &bytes, &length)) return NULL;
+    @autoreleasepool {
+        NSMutableDictionary *query = CKConfigKeychainQuery([NSString stringWithUTF8String:account]);
+        NSData *data = [NSData dataWithBytes:bytes length:(NSUInteger)length];
+        NSDictionary *update = @{(__bridge id)kSecValueData: data};
+        OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)update);
+        if (status == errSecItemNotFound) {
+            query[(__bridge id)kSecValueData] = data;
+            query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+            status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
+        }
+        if (status != errSecSuccess) {
+            PyErr_Format(PyExc_RuntimeError, "Keychain config write failed (%d)", (int)status);
+            return NULL;
+        }
+        Py_RETURN_NONE;
+    }
+}
+
+static PyMethodDef CKConfigMethods[] = {
+    {"read", CKConfigRead, METH_VARARGS, NULL},
+    {"write", CKConfigWrite, METH_VARARGS, NULL},
+    {NULL, NULL, 0, NULL}
+};
+
+static struct PyModuleDef CKConfigModule = {
+    PyModuleDef_HEAD_INIT, "_ck115_keychain", NULL, -1, CKConfigMethods
+};
+
+static PyObject *CKConfigInit(void) { return PyModule_Create(&CKConfigModule); }
 
 static void SyncBackend(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -70,6 +153,10 @@ static void *PyThread(void *unused) {
         }
         setenv("CK115_LOG", [gWork stringByAppendingPathComponent:@"embedded_boot.log"].UTF8String, 1);
         setenv("CK115_SCRIPT", scriptC, 1);
+        if (PyImport_AppendInittab("_ck115_keychain", CKConfigInit) == -1) {
+            CKLog(@"Python: could not register Keychain storage");
+            return NULL;
+        }
         CKLog(@"Python: pre-initialize");
         PyPreConfig pre;
         PyPreConfig_InitIsolatedConfig(&pre);
@@ -460,7 +547,7 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
     if (!name.length) name = @"115ck_export";
     NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
     if (!d.length) return;
-    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"exports"];
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *path = [dir stringByAppendingPathComponent:name];
     if (![d writeToFile:path atomically:YES]) return;
@@ -474,8 +561,11 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
         }
         UIViewController *top = w.rootViewController;
         while (top.presentedViewController) top = top.presentedViewController;
-        if (!top) return;
+        if (!top) { [NSFileManager.defaultManager removeItemAtPath:dir error:nil]; return; }
         UIActivityViewController *a = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+        a.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *error) {
+            [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        };
         a.popoverPresentationController.sourceView = top.view;
         a.popoverPresentationController.sourceRect = CGRectMake(top.view.bounds.size.width / 2, top.view.bounds.size.height / 2, 1, 1);
         [top presentViewController:a animated:YES completion:nil];
@@ -513,6 +603,13 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
     self.view.backgroundColor = [UIColor colorWithRed:6/255.0 green:8/255.0 blue:14/255.0 alpha:1];
     WKWebViewConfiguration *c = [WKWebViewConfiguration new];
     c.allowsInlineMediaPlayback = YES;
+    if (gBootToken.length) {
+        NSString *script = [NSString stringWithFormat:
+            @"if(location.origin==='http://127.0.0.1:%d'){Object.defineProperty(window,'__ck115NativeSession',{value:'%@',configurable:true});}",
+            kPort, CKHmacHex(gBootToken, @"115ck-native-session-v1")];
+        [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:script
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
+    }
     [c.userContentController addScriptMessageHandler:[CKBridge new] name:@"ck"];
     [c.userContentController addScriptMessageHandlerWithReply:[CKAuth new] contentWorld:WKContentWorld.pageWorld name:@"auth"];
     static CKNotify *gNotify; gNotify = [CKNotify new];
@@ -959,10 +1056,21 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
 
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    gWork = [docs stringByAppendingPathComponent:@"115ck"];
+    NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    gWork = [support stringByAppendingPathComponent:@"115ck"];
+    if (!CKPreparePrivateWorkDirectory([docs stringByAppendingPathComponent:@"115ck"])) {
+        self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        UIViewController *failure = [UIViewController new];
+        self.window.rootViewController = failure;
+        [self.window makeKeyAndVisible];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法迁移本机数据"
+            message:@"请保留旧数据，检查可用存储后重新打开 115CK。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        dispatch_async(dispatch_get_main_queue(), ^{ [failure presentViewController:alert animated:YES completion:nil]; });
+        return YES;
+    }
     static CKNotify *gNote0; gNote0 = [CKNotify new];
     UNUserNotificationCenter.currentNotificationCenter.delegate = gNote0;
-    [NSFileManager.defaultManager createDirectoryAtPath:gWork withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *logp = [gWork stringByAppendingPathComponent:@"embedded_boot.log"];
     freopen(logp.UTF8String, "a", stdout);
     freopen(logp.UTF8String, "a", stderr);
@@ -970,7 +1078,6 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
     gBootToken = CKRandHex(32);
     setenv("CK115_BOOT_TOKEN", gBootToken.UTF8String, 1);
     setenv("CK115_EMBEDDED", "1", 1);
-    setenv("HOME", docs.UTF8String, 1);
     setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
     setenv("SSL_CERT_FILE", [gWork stringByAppendingPathComponent:@"cacert.pem"].UTF8String, 1);
     [self startAudio];
