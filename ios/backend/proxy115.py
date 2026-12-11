@@ -88,6 +88,16 @@ SESSION_TOKEN = secrets.token_hex(32)
 # 启动口令：由 iOS 壳每次启动随机生成并经环境变量传入；读到后立即从环境里删除，
 # 不落盘、不写日志。没有（电脑/Pyto 手动运行）时不发 Proof，行为与以前一致。
 BOOT_TOKEN = os.environ.pop("CK115_BOOT_TOKEN", "")
+EMBEDDED_MODE = bool(os.environ.get("CK115_EMBEDDED"))
+NATIVE_SESSION_PROOF = (hmac.new(BOOT_TOKEN.encode(), b"115ck-native-session-v1", hashlib.sha256).hexdigest()
+                        if EMBEDDED_MODE and BOOT_TOKEN else "")
+if EMBEDDED_MODE:
+    try:
+        import _ck115_keychain as CONFIG_KEYCHAIN
+    except ImportError:
+        CONFIG_KEYCHAIN = None
+else:
+    CONFIG_KEYCHAIN = None
 
 # POST 请求体上限（CK 级别数据远远用不到 64KB）
 MAX_POST_BODY = 2 * 1024 * 1024
@@ -176,6 +186,82 @@ NOTIFY_LOCK = threading.RLock()
 NOTIFY_WAKE = threading.Event()
 NOTIFY_STOP = threading.Event()
 NOTIFY_RETRY_DELAYS = (60, 300, 900, 1800)
+# 原生配置以 Keychain 为唯一存储。无 Keychain 的 CLI 默认只保存在内存。
+ALLOW_CLI_PLAINTEXT_CONFIG = os.environ.get("CK115_ALLOW_PLAINTEXT_CONFIG") == "1"
+_CLI_PRIVATE_CONFIGS = {}
+
+
+
+def _keychain_config_account(path):
+    if CONFIG_KEYCHAIN is None:
+        if EMBEDDED_MODE:
+            raise RuntimeError("原生 Keychain 配置存储不可用")
+        return None
+    return os.path.basename(path)
+
+
+def _read_config_file(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _read_private_config(path):
+    account = _keychain_config_account(path)
+    if account is None:
+        if ALLOW_CLI_PLAINTEXT_CONFIG:
+            return _read_config_file(path)
+        with _secret_config_lock(path):
+            return json.loads(_CLI_PRIVATE_CONFIGS.get(os.path.realpath(path), b"{}"))
+    with _secret_config_lock(path):
+        secured = CONFIG_KEYCHAIN.read(account)
+        try:
+            legacy = _read_config_file(path)
+        except FileNotFoundError:
+            return {} if secured is None else json.loads(secured)
+        if not isinstance(legacy, dict):
+            raise RuntimeError("旧配置格式无效，已保留文件")
+        if secured is None:
+            secured = json.dumps(legacy, ensure_ascii=False).encode("utf-8")
+            CONFIG_KEYCHAIN.write(account, secured)
+            if CONFIG_KEYCHAIN.read(account) != secured:
+                raise RuntimeError("Keychain 配置迁移回读失败，已保留旧文件")
+        elif json.loads(secured) != legacy:
+            raise RuntimeError("Keychain 和旧配置内容不同，已保留两份数据")
+        os.unlink(path)
+        return legacy
+
+
+def _write_private_config(path, value):
+    account = _keychain_config_account(path)
+    if account is None:
+        if ALLOW_CLI_PLAINTEXT_CONFIG:
+            save_secret_config(path, value)
+        else:
+            with _secret_config_lock(path):
+                _CLI_PRIVATE_CONFIGS[os.path.realpath(path)] = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return
+    with _secret_config_lock(path):
+        _read_private_config(path)
+        encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        CONFIG_KEYCHAIN.write(account, encoded)
+        if CONFIG_KEYCHAIN.read(account) != encoded:
+            raise RuntimeError("Keychain 配置写入回读失败")
+
+
+def _clear_private_config(path):
+    if _keychain_config_account(path) is not None:
+        _write_private_config(path, {})
+        return
+    with _secret_config_lock(path):
+        if not ALLOW_CLI_PLAINTEXT_CONFIG:
+            _CLI_PRIVATE_CONFIGS.pop(os.path.realpath(path), None)
+            return
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
 SYSTEM_NOTIFY_FILE = os.path.join(BASE_DIR, "system_notify_queue.jsonl")
 SYSTEM_NOTIFY_LOCK = threading.Lock()
 DIR_WATCH_STOP = threading.Event()  # 目录体积监听线程的停止信号
@@ -1103,62 +1189,51 @@ def _diagnostic_file_states():
 
 
 def build_diagnostic_zip(params):
-    """生成不含任何凭据的 ZIP 故障包，以 base64 返回给本机前端下载。"""
-    params = params if isinstance(params, dict) else {}
-    frontend_logs = _scrub_diagnostic_text(params.get("frontend_logs") or "", 120000)
-    client = params.get("client") if isinstance(params.get("client"), dict) else {}
-    safe_client = {str(k)[:60]: _scrub_diagnostic_text(v)[:500]
-                   for k, v in list(client.items())[:20]}
-    notify_cfg = _load_notify_config()
+    """默认只导出统计项，详细记录须由用户在导出时选择。"""
+    detailed = isinstance(params, dict) and params.get("detailed") is True
     with AUTO_LOCK:
-        auto_snapshot = {key: AUTO_JOB.get(key) for key in
-                         ("enabled", "running", "next_run", "last_run", "started_at", "last_result")}
-        watch_cfg_snapshot = WATCH_JOB.get("config") or {}
-        watch_snapshot = {
-            "enabled": bool(WATCH_JOB.get("enabled")),
-            "source_cids": watch_cfg_snapshot.get("source_cids"),
-            "watch_interval_seconds": watch_cfg_snapshot.get("watch_interval_seconds"),
-            "watch_active_interval_seconds": watch_cfg_snapshot.get("watch_active_interval_seconds"),
-            "watch_stable_rounds": watch_cfg_snapshot.get("watch_stable_rounds"),
-        }
-    with DIAGNOSTIC_LOCK:
-        events = list(DIAGNOSTIC_EVENTS)
-    failures = _failure_rows(300, include_resolved=True)
+        tasks = {name: {"enabled": bool(job.get("enabled")), "running": bool(job.get("running"))}
+                 for name, job in (("auto", AUTO_JOB), ("watch", WATCH_JOB))}
     summary = {
-        "generated_at": time.time(), "proxy_version": PROXY_VERSION,
-        "python": sys.version.split()[0], "platform": platform.platform(),
-        "pyto_runtime": IS_PYTO_RUNTIME, "port": PORT,
-        "client": safe_client, "database_counts": _diagnostic_db_counts(),
-        "local_file_states": _diagnostic_file_states(),
-        "notification": {
-            "enabled": bool(notify_cfg.get("enabled")),
-            "provider": str(notify_cfg.get("provider") or ""),
-            "credentials_present": {
-                "app_token": bool(notify_cfg.get("app_token")), "uid": bool(notify_cfg.get("uid")),
-                "spt": bool(notify_cfg.get("spt")), "webhook": bool(notify_cfg.get("webhook"))
-            }
-        },
-        "auto_job": auto_snapshot,
-        "watch_job": watch_snapshot,
-        "privacy": "CK、TMDB 密钥、通知密钥与会话令牌均未导出"
+        "proxy_version": PROXY_VERSION, "python": sys.version.split()[0],
+        "database_counts": _diagnostic_db_counts(), "local_file_states": _diagnostic_file_states(),
+        "tasks": tasks, "detailed": detailed,
     }
+    for state in summary["local_file_states"].values():
+        state.pop("modified_at", None)
+
+    files = {"诊断摘要.json": json.dumps(summary, ensure_ascii=False, indent=2)}
+    if detailed:
+        client = params.get("client")
+        client = client if isinstance(client, dict) else {}
+        client_fields = ("user_agent", "language", "screen", "timezone")
+        files["客户端信息.json"] = json.dumps(
+            {key: _scrub_diagnostic_text(client[key], 500) for key in client_fields if key in client},
+            ensure_ascii=False, indent=2)
+        files["前端状态日志.txt"] = _scrub_diagnostic_text(params.get("frontend_logs"), 120000)
+        with DIAGNOSTIC_LOCK:
+            events = list(DIAGNOSTIC_EVENTS)
+        safe_events = [
+            {key: _scrub_diagnostic_text(event[key]) for key in ("time", "level", "area", "message")
+             if key in event}
+            for event in events if isinstance(event, dict)]
+        failures = []
+        for record in _failure_rows(100, include_resolved=True):
+            item = record.get("item") or {}
+            failures.append({key: _scrub_diagnostic_text(item[key], 500)
+                             for key in ("original", "new_name", "path") if key in item})
+        files["后端事件.json"] = json.dumps(safe_events, ensure_ascii=False, indent=2)
+        files["整理失败摘要.json"] = json.dumps(failures, ensure_ascii=False, indent=2)
     stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("诊断摘要.json", json.dumps(summary, ensure_ascii=False, indent=2, default=str))
-        archive.writestr("前端状态日志.txt", frontend_logs or "（无前端日志）")
-        archive.writestr("后端事件.json", json.dumps(events, ensure_ascii=False, indent=2, default=str))
-        archive.writestr("整理失败记录.json", json.dumps(failures, ensure_ascii=False, indent=2, default=str))
-        archive.writestr("说明.txt", "此故障包不包含 CK、TMDB API Key、通知密钥或会话令牌。\n"
-                         "请在反馈问题时附上该 ZIP，并说明复现步骤和大致发生时间。\n")
+        for name, content in files.items():
+            archive.writestr(name, content)
     data = buffer.getvalue()
-    _record_diagnostic("info", "diagnostic", "已生成故障包",
-                       {"bytes": len(data), "failure_records": len(failures)})
+    _record_diagnostic("info", "diagnostic", "已生成故障包", {"bytes": len(data), "detailed": detailed})
     return {"state": 1, "filename": "115CK_Diagnostic_%s.zip" % stamp,
             "mime": "application/zip", "data_base64": base64.b64encode(data).decode("ascii"),
             "size": len(data)}
-
-
 
 
 def _check_failure_new_name(original, new_name):
@@ -1708,8 +1783,7 @@ def _init_notify_schema(db):
 
 def _load_notify_config():
     try:
-        with open(NOTIFY_CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_private_config(NOTIFY_CONFIG_FILE)
         data = data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         data = {}
@@ -1724,7 +1798,7 @@ def _save_notify_config(config):
 
 def _save_notify_config_locked(config):
     allowed = {key: config.get(key) for key in (
-        "enabled", "provider", "spt", "app_token", "uid", "webhook",
+        "enabled", "provider", "spt", "app_token", "uid", "webhook", "external_details",
         "on_start", "on_progress", "on_success", "on_error", "on_attention",
         "success_mode", "daily_report", "daily_report_hour", "daily_report_time",
         "health_monitor", "stage_notice_version", "client_timezone",
@@ -1743,7 +1817,7 @@ def _save_notify_config_locked(config):
                 allowed[key] = current[key]
             else:
                 allowed.pop(key, None)
-    save_secret_config(NOTIFY_CONFIG_FILE, allowed)
+    _write_private_config(NOTIFY_CONFIG_FILE, allowed)
     return allowed
 
 
@@ -2196,30 +2270,38 @@ class _SplitTimeoutHTTPSHandler(HTTPSHandler):
 
 
 class _SafeRedirectHandler(HTTPRedirectHandler):
-    """跨主机重定向时丢弃 Cookie / Authorization，避免 115 登录态被带到其它站点。"""
+    """禁止 HTTPS 降级，跨源时剥离会话凭据。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        source, target = urlparse(req.full_url), urlparse(newurl)
+        if (source.scheme == "https" and target.scheme != "https") or target.username is not None:
+            return None
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            try:
-                if urlparse(newurl).hostname != urlparse(req.full_url).hostname:
-                    for name in ("Cookie", "Authorization"):
-                        new_req.headers.pop(name, None)
-                        new_req.headers.pop(name.lower(), None)
-                        new_req.unredirected_hdrs.pop(name, None)
-                        new_req.unredirected_hdrs.pop(name.capitalize(), None)
-            except Exception as _e:
-                _swallow("redirect_request:3", _e)
+        if new_req is not None and (source.scheme, source.hostname, source.port) != (
+                target.scheme, target.hostname, target.port):
+            for name in ("Cookie", "Authorization"):
+                new_req.remove_header(name)
         return new_req
 
 
-try:
-    _OPEN_115 = build_opener(_SplitTimeoutHTTPSHandler(), _SafeRedirectHandler()).open
-except Exception:  # 极端环境下回退到标准 urlopen
-    _OPEN_115 = urlopen
+_OPEN_115 = build_opener(_SplitTimeoutHTTPSHandler(), _SafeRedirectHandler()).open
 
 
-def fetch(url, data=None, timeout=15, cookie=None, extra_headers=None, throttle=True):
+class _NoExternalRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPEN_EXTERNAL = build_opener(_NoExternalRedirect()).open
+
+
+def _external_https(value):
+    parsed = urlparse(str(value or "").strip())
+    return parsed.scheme == "https" and bool(parsed.hostname) and not (
+        parsed.username is not None or parsed.password is not None)
+
+
+def fetch(url, data=None, timeout=15, cookie=None, extra_headers=None, throttle=True, opener=None):
     """统一的上游请求：data 非空即为 POST；cookie / extra_headers 两种用法都支持。
     throttle=False 用于非 115 的目标（如媒体库刷新），不参与 115 的全局限速。"""
     if throttle:
@@ -2232,7 +2314,7 @@ def fetch(url, data=None, timeout=15, cookie=None, extra_headers=None, throttle=
     req = Request(url, data=data, headers=headers)
     if SERVER_STOPPING.is_set():
         raise RuntimeError("backend stopping")
-    with _OPEN_115(req, timeout=timeout) as r:
+    with (opener or _OPEN_115)(req, timeout=timeout) as r:
         if SERVER_STOPPING.is_set():
             raise RuntimeError("backend stopping")
         return r.read(), r.headers.get("Content-Type", "application/octet-stream")
@@ -2997,10 +3079,9 @@ AI_SYSTEM_PROMPT = (
 
 def _load_ai_config():
     try:
-        with open(AI_CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_private_config(AI_CONFIG_FILE)
         return dict(AI_DEFAULT, **data) if isinstance(data, dict) else dict(AI_DEFAULT)
-    except Exception:
+    except (OSError, ValueError):
         return dict(AI_DEFAULT)
 
 
@@ -3028,11 +3109,9 @@ def _save_ai_config_locked(config):
     except (TypeError, ValueError):
         saved["min_confidence"] = 0.7
     url = str(saved.get("base_url") or "").strip()
-    if url:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError("AI 接口地址必须是 http/https 完整网址")
-    save_secret_config(AI_CONFIG_FILE, saved)
+    if url and not _external_https(url):
+        raise ValueError("AI 接口地址必须使用 HTTPS，且网址不能包含账号或密码")
+    _write_private_config(AI_CONFIG_FILE, saved)
     return saved
 
 
@@ -3061,6 +3140,8 @@ def _ai_endpoint(base_url):
 
 
 def _ai_chat(cfg, user_text, timeout=30):
+    if not _external_https(cfg.get("base_url")):
+        raise ValueError("AI 接口必须使用 HTTPS，请更新旧设置")
     body = json.dumps({
         "model": cfg["model"], "temperature": 0, "max_tokens": 2000,
         "response_format": {"type": "json_object"},
@@ -3070,7 +3151,7 @@ def _ai_chat(cfg, user_text, timeout=30):
         "Content-Type": "application/json", "Accept": "application/json",
         "Authorization": "Bearer " + str(cfg["api_key"]), "User-Agent": "115-TMDB-Renamer/1.0"})
     try:
-        with urlopen(req, timeout=timeout) as response:
+        with _OPEN_EXTERNAL(req, timeout=timeout) as response:
             data = json.loads(response.read().decode("utf-8", "replace"))
     except HTTPError as exc:
         if exc.code in (401, 403):
@@ -4080,6 +4161,12 @@ def send_task_notification(config, title, content, stage="", url="", notice_id="
             except OSError as _exc:
                 raise ValueError("系统通知队列写入失败：" + str(_exc)[:100])
         return {"state": 1, "provider": "system", "response": {"queued": True}}
+    if config.get("external_details") is not True:
+        title = "115 智能托管"
+        content = {"start": "任务已开始", "progress": "任务进行中", "success": "任务已完成",
+                   "error": "任务出现错误", "attention": "任务需要确认", "test": "测试通知"}.get(
+                       stage, "有新的任务通知")
+        url = ""
     title = str(title or "115 智能托管")[:100]
     content = str(content or "")[:38000]
     prefix = {"start": "🚀", "progress": "⏳", "success": "✅", "error": "❌",
@@ -4179,10 +4266,9 @@ MEDIA_HOOK_DEFAULT = {
 
 def _load_media_hook_config():
     try:
-        with open(MEDIA_HOOK_CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_private_config(MEDIA_HOOK_CONFIG_FILE)
         return dict(MEDIA_HOOK_DEFAULT, **data) if isinstance(data, dict) else dict(MEDIA_HOOK_DEFAULT)
-    except Exception:
+    except (OSError, ValueError):
         return dict(MEDIA_HOOK_DEFAULT)
 
 
@@ -4211,11 +4297,9 @@ def _save_media_hook_config_locked(config):
     except Exception:
         saved["max_paths"] = 20
     url = str(saved.get("url") or "").strip()
-    if url:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError("媒体库刷新地址必须是 http/https 完整网址")
-    save_secret_config(MEDIA_HOOK_CONFIG_FILE, saved)
+    if url and not _external_https(url):
+        raise ValueError("媒体库刷新地址必须使用 HTTPS，且网址不能包含账号或密码")
+    _write_private_config(MEDIA_HOOK_CONFIG_FILE, saved)
     return saved
 
 
@@ -4319,9 +4403,8 @@ def trigger_media_refresh(paths, config=None):
     url = str(config.get("url") or "").strip()
     if not url:
         return {"state": 0, "message": "未配置媒体库刷新地址"}
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return {"state": 0, "message": "媒体库刷新地址无效"}
+    if not _external_https(url):
+        return {"state": 0, "message": "媒体库刷新必须使用 HTTPS，请更新旧设置"}
     targets = _collapse_refresh_paths(
         [_hook_path(x, config.get("mount_prefix")) for x in (paths or [])],
         config.get("max_paths") or 20)
@@ -4340,7 +4423,7 @@ def trigger_media_refresh(paths, config=None):
         for attempt in range(2):
             try:
                 body, _ = fetch(url, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                                timeout=20, extra_headers=headers, throttle=False)
+                                timeout=20, extra_headers=headers, throttle=False, opener=_OPEN_EXTERNAL)
                 text = body.decode("utf-8", "replace")[:300]
                 try:
                     data = json.loads(text)
@@ -6477,16 +6560,15 @@ def _persist_auto_job(enabled, config=None, next_run=None):
     data = {"enabled": bool(enabled), "config": config if enabled else None,
             "next_run": float(next_run or 0) if enabled else None, "saved_at": time.time()}
     try:
-        save_secret_config(AUTO_CONFIG_FILE, data)
+        _write_private_config(AUTO_CONFIG_FILE, data)
     except OSError:
-        # save_secret_config 只负责清理自己创建的独立临时文件。
-        pass
+        if EMBEDDED_MODE:
+            raise
 
 
 def _restore_auto_job():
     try:
-        with open(AUTO_CONFIG_FILE, "r", encoding="utf-8") as f:
-            saved = json.load(f)
+        saved = _read_private_config(AUTO_CONFIG_FILE)
         if not saved.get("enabled") or not isinstance(saved.get("config"), dict):
             return False
         config = _validate_auto_config(saved["config"])
@@ -6507,16 +6589,15 @@ def _persist_watch_job(enabled, config=None):
     互不覆盖，这样关掉定时任务不会连带把监听配置也清空。"""
     data = {"enabled": bool(enabled), "config": config if enabled else None, "saved_at": time.time()}
     try:
-        save_secret_config(WATCH_CONFIG_FILE, data)
+        _write_private_config(WATCH_CONFIG_FILE, data)
     except OSError:
-        # save_secret_config 只负责清理自己创建的独立临时文件。
-        pass
+        if EMBEDDED_MODE:
+            raise
 
 
 def _restore_watch_job():
     try:
-        with open(WATCH_CONFIG_FILE, "r", encoding="utf-8") as f:
-            saved = json.load(f)
+        saved = _read_private_config(WATCH_CONFIG_FILE)
         if not saved.get("enabled") or not isinstance(saved.get("config"), dict):
             return False
         config = _validate_auto_config(saved["config"])
@@ -6927,7 +7008,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error("forbidden origin", code=403)
             return False
         if path == "/api115/session":
-            return True  # 颁发令牌本身只要求来源合法
+            if EMBEDDED_MODE:
+                proof = self.headers.get("X-115CK-Native-Session", "")
+                if not NATIVE_SESSION_PROOF or not hmac.compare_digest(
+                        proof.encode("utf-8"), NATIVE_SESSION_PROOF.encode("ascii")):
+                    self._send_error("native session required", code=403)
+                    return False
+            return True
         auth = self.headers.get("Authorization", "")
         if auth != "Bearer " + SESSION_TOKEN:
             self._send_error("unauthorized", code=401)
@@ -7368,10 +7455,7 @@ class Handler(BaseHTTPRequestHandler):
                     _save_notify_config(params.get("notify") or {})
                     result = {"state": 1, "notify": _masked_notify_config()}
                 elif action == "clear":
-                    try:
-                        os.remove(NOTIFY_CONFIG_FILE)
-                    except FileNotFoundError:
-                        pass
+                    _clear_private_config(NOTIFY_CONFIG_FILE)
                     # 清除配置的同时取消队列里未发送的通知，
                     # 避免日后重新开启时把过期消息补发出去。
                     with NOTIFY_LOCK, _notify_db() as db:
@@ -7674,8 +7758,7 @@ class Handler(BaseHTTPRequestHandler):
                     if action == "save":
                         _save_media_hook_config(params.get("hook") or {})
                     elif action == "clear":
-                        if os.path.exists(MEDIA_HOOK_CONFIG_FILE):
-                            os.remove(MEDIA_HOOK_CONFIG_FILE)
+                        _clear_private_config(MEDIA_HOOK_CONFIG_FILE)
                 except ValueError as exc:
                     return self._send_error(str(exc)[:180])
                 self._send(json.dumps({"state": 1, "hook": _masked_media_hook_config()},
@@ -7685,8 +7768,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     if action == "save":
                         _save_ai_config(params.get("ai") or {})
-                    elif action == "clear" and os.path.exists(AI_CONFIG_FILE):
-                        os.remove(AI_CONFIG_FILE)
+                    elif action == "clear":
+                        _clear_private_config(AI_CONFIG_FILE)
                 except ValueError as exc:
                     return self._send_error(str(exc)[:180])
                 self._send(json.dumps({"state": 1, "ai": _masked_ai_config()},
@@ -7939,6 +8022,17 @@ if __name__ == "__main__":
         ALLOWED_ORIGINS.clear()
         ALLOWED_ORIGINS.update(_build_allowed_origins(actual_port))
         print(f"端口 {PORT} 被占用，已自动改用 {actual_port}")
+    if EMBEDDED_MODE and BOOT_TOKEN:
+        # 在启用后台任务之前迁移已有配置；任一失败时保留原文件并停止启动。
+        try:
+            for config_path in (NOTIFY_CONFIG_FILE, MEDIA_HOOK_CONFIG_FILE, AUTO_CONFIG_FILE,
+                                WATCH_CONFIG_FILE, AI_CONFIG_FILE):
+                _read_private_config(config_path)
+        except Exception:
+            server.server_close()
+            raise
+    elif not ALLOW_CLI_PLAINTEXT_CONFIG and not os.environ.get("CK115_EMBEDDED"):
+        print("命令行模式默认仅在内存中保存含凭据的配置。")
     # 候补端口构造失败时会触发清理；成功绑定后再重置本次运行的停止标志。
     # SQLite 启动时完成初始化，运行期每连接仍检查版本以支持同路径重建。
     with _organizer_db():
