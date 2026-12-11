@@ -40,6 +40,8 @@
   var MODE = null; // "direct" | "proxy"
   var token = null;
   var sessionToken = ""; // 本地代理会话令牌，仅存内存，不落盘
+  var nativeSessionProof = window.__ck115NativeSession || "";
+  delete window.__ck115NativeSession;
   var backendVersion = 0;
   var backendCapabilities = {};
   var backendStatus = "checking";
@@ -414,8 +416,9 @@
     if (backendProbe) return backendProbe.promise;
     var checkId = ++backendCheckSerial;
     var controller = new AbortController();
-    // 先试本地代理：获取会话令牌（同源 fetch 自动带 Referer，后端校验后颁发 token）
-    var promise = controlJson("/api115/session?_=" + Date.now(), {}, 1200, controller).then(function (res) {
+    // 原生壳额外证明此页面属于当前启动的 App。
+    var headers = nativeSessionProof ? { "X-115CK-Native-Session": nativeSessionProof } : {};
+    var promise = controlJson("/api115/session?_=" + Date.now(), { headers: headers }, 1200, controller).then(function (res) {
       if (!res || !res.token) throw new Error("no token");
       if (checkId !== backendCheckSerial || backendStopping) return;
       sessionToken = res.token;

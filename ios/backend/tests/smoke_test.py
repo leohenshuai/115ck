@@ -74,6 +74,11 @@ for f in refs:
         ok = subprocess.run(["node", "--check", os.path.join(BACK, f)], capture_output=True).returncode == 0
         check("JS 语法 " + f, ok)
 
+vault_tests = subprocess.run(["node", "--test", os.path.join(HERE, "vault_migration.test.cjs")],
+                             capture_output=True, text=True, timeout=30)
+print(vault_tests.stdout + vault_tests.stderr, end="")
+check("CK 保险库迁移回归", vault_tests.returncode == 0)
+
 # 真起后端：静态资源 200，敏感文件 404
 # 先向系统申请空闲端口；释放后到子进程绑定之间仍有竞争窗口，下面用 Proof 兜底。
 with socket.socket() as listener:

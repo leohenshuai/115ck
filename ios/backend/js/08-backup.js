@@ -3,6 +3,7 @@
   var exportBtn = document.getElementById("exportDataBtn"),
     importBtn = document.getElementById("importDataBtn"),
     diagnosticBtn = document.getElementById("exportDiagnosticBtn"),
+    detailBtn = document.getElementById("exportDiagnosticDetailBtn"),
     fileInput = document.getElementById("importDataFile");
   if (!exportBtn || !importBtn || !fileInput) return;
 
@@ -37,23 +38,27 @@
     }
   });
 
-  if (diagnosticBtn) diagnosticBtn.addEventListener("click", function () {
+  function exportDiagnostic(detailed, button) {
     if (!(window.getMode && window.getMode() === "proxy") || !window.fetchJson115) {
       window.addLog("导出故障包需要先启动本地后端", "warn"); return;
     }
-    diagnosticBtn.disabled = true; diagnosticBtn.textContent = "正在生成故障包…";
-    var keys = [];
-    try { for (var i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i)); } catch (e) {}
-    var logBox = document.getElementById("logBox");
+    var logBox = detailed && document.getElementById("logBox");
+    var logs = logBox ? logBox.innerText : "";
+    var client = detailed ? {
+      user_agent: navigator.userAgent,
+      language: navigator.language,
+      screen: screen.width + "x" + screen.height,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone
+    } : {};
+    if (detailed && !window.confirm("详细故障包预览\n\n" +
+        "包含最近的前端日志（" + logs.length + " 字符）、后端事件、最近失败项的文件名与目录，" +
+        "以及设备浏览器信息、语言、屏幕尺寸和时区。请在分享前检查内容。\n\n导出详细故障包？")) return;
+
+    var label = button.textContent;
+    button.disabled = true; button.textContent = "正在生成故障包…";
     window.fetchJson115("/api115/diagnostic/export", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        frontend_logs: logBox ? logBox.innerText : "",
-        client: { user_agent: navigator.userAgent, language: navigator.language,
-          online: navigator.onLine, screen: screen.width + "x" + screen.height,
-          timezone: (function () { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) { return ""; } })(),
-          local_storage_keys: keys.join(",") }
-      })
+      body: JSON.stringify(detailed ? { detailed: true, frontend_logs: logs, client: client } : {})
     }).then(function (res) {
       if (!res || !res.state || !res.data_base64) throw new Error((res && res.message) || "后端未返回故障包");
       var binary = atob(res.data_base64), bytes = new Uint8Array(binary.length);
@@ -63,12 +68,19 @@
       a.href = url; a.download = res.filename || ("115CK_Diagnostic_" + stamp() + ".zip");
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
-      window.addLog("故障包已导出（不含 CK、TMDB 密钥和通知密钥）", "success");
+      window.addLog(detailed ? "详细故障包已导出，请检查后再分享" : "脱敏故障包已导出", "success");
     }).catch(function (e) {
       window.addLog("故障包导出失败：" + e.message, "error");
     }).finally(function () {
-      diagnosticBtn.disabled = false; diagnosticBtn.textContent = "🧰 一键导出故障包";
+      button.disabled = false; button.textContent = label;
     });
+  }
+
+  if (diagnosticBtn) diagnosticBtn.addEventListener("click", function () {
+    exportDiagnostic(false, diagnosticBtn);
+  });
+  if (detailBtn) detailBtn.addEventListener("click", function () {
+    exportDiagnostic(true, detailBtn);
   });
 
   importBtn.addEventListener("click", function () { fileInput.click(); });
