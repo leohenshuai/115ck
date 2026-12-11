@@ -81,33 +81,56 @@
     });
   }
   function loadList() {
-    if (!masterKey) return Promise.resolve([]);
+    var key = masterKey;
+    if (!key) return Promise.resolve([]);
     var legacy = localStorage.getItem(LEGACY_KEY);
     var enc = localStorage.getItem(DATA_KEY);
-    function migrateLegacy(arr) {
-      // 旧版明文数据：合并进内存列表，并删除明文 key（随后由 save() 写回密文）
-      if (legacy) {
-        try {
-          var old = JSON.parse(legacy);
-          if (Array.isArray(old)) arr = arr.concat(old);
-        } catch (e) { /* 忽略损坏数据 */ }
-        localStorage.removeItem(LEGACY_KEY);
+
+    function readList(ciphertext) {
+      if (ciphertext === null) return Promise.resolve([]);
+      return Promise.resolve().then(function () {
+        return decryptText(key, ciphertext);
+      }).then(function (text) {
+        var list = JSON.parse(text);
+        if (!Array.isArray(list)) throw new Error("加密 CK 列表格式无效");
+        return list;
+      });
+    }
+
+    return readList(enc).then(function (list) {
+      if (legacy === null) return list;
+      var old = JSON.parse(legacy);
+      if (!Array.isArray(old)) throw new Error("旧版 CK 列表格式无效");
+
+      // 上一次可能已经写入密文，但在删除旧列表前被中断。
+      var existing = new Set(list.map(function (entry) { return JSON.stringify(entry); }));
+      var merged = list.concat(old.filter(function (entry) {
+        var identity = JSON.stringify(entry);
+        if (existing.has(identity)) return false;
+        existing.add(identity);
+        return true;
+      }));
+
+      function checkSnapshot(expected) {
+        if (masterKey !== key || localStorage.getItem(LEGACY_KEY) !== legacy ||
+            localStorage.getItem(DATA_KEY) !== expected) {
+          throw new Error("迁移期间 CK 列表发生变化，请重新解锁");
+        }
       }
-      return arr;
-    }
-    if (enc) {
-      return decryptText(masterKey, enc).then(function (text) {
-        var arr = JSON.parse(text);
-        return migrateLegacy(Array.isArray(arr) ? arr : []);
-      }).catch(function () { return migrateLegacy([]); })
-        .then(function (arr) {
-          // 若发生了旧版明文迁移，立即把合并结果加密写回
-          if (legacy) return saveList(arr).then(function () { return arr; });
-          return arr;
+
+      return encryptText(key, JSON.stringify(merged)).then(function (ciphertext) {
+        checkSnapshot(enc);
+        localStorage.setItem(DATA_KEY, ciphertext);
+        return readList(localStorage.getItem(DATA_KEY)).then(function (saved) {
+          checkSnapshot(ciphertext);
+          if (JSON.stringify(saved) !== JSON.stringify(merged)) {
+            throw new Error("CK 迁移回读校验失败");
+          }
+          localStorage.removeItem(LEGACY_KEY);
+          return saved;
         });
-    }
-    var arr = migrateLegacy([]);
-    return saveList(arr).then(function () { return arr; });
+      });
+    });
   }
   function clearSecureData() {
     localStorage.removeItem(DATA_KEY);
