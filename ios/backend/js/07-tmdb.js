@@ -116,6 +116,7 @@
 
   function notificationConfig() {
     return Object.assign({ enabled: notifyEnabledEl.checked, provider: notifyProviderEl.value,
+      external_details: $("tmdbNotifyExternalDetails").checked,
       app_token: notifyAppTokenEl.value.trim(), uid: notifyUidEl.value.trim(),
       spt: notifySptEl.value.trim(), webhook: notifyWebhookEl.value.trim(),
       on_start: notifyStartEl.checked,
@@ -130,6 +131,7 @@
     config = config || {};
     if (typeof config.enabled === "boolean") notifyEnabledEl.checked = config.enabled;
     if (config.provider) notifyProviderEl.value = config.provider;
+    $("tmdbNotifyExternalDetails").checked = config.external_details === true;
     if (config.spt) notifySptEl.value = config.spt;
     if (config.app_token) notifyAppTokenEl.value = config.app_token;
     if (config.uid) notifyUidEl.value = config.uid;
@@ -3021,6 +3023,7 @@
     }, 250);
   }
   notifyProviderEl.addEventListener("change", function () { updateNotifyProviderUi(); autoSaveNotifySettings(); });
+  $("tmdbNotifyExternalDetails").addEventListener("change", autoSaveNotifySettings);
   $("mediaHookSaveBtn").addEventListener("click", function () { saveMediaHookConfig(false); });
   $("mediaHookTestBtn").addEventListener("click", testMediaRefresh);
   $("mediaHookEnabled").addEventListener("change", function () { saveMediaHookConfig(true); });
