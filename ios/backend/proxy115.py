@@ -17,6 +17,7 @@
 
 import base64
 import difflib
+import errno
 import http.client
 import hashlib
 import hmac
@@ -26,6 +27,7 @@ import os
 import platform
 import re
 import secrets
+import selectors
 import socket
 import sqlite3
 import sys
@@ -7915,26 +7917,59 @@ class Handler(BaseHTTPRequestHandler):
             self._send(f.read(), ctype)
 
 
+def _bind_embedded_with_retry(retry_fd):
+    """只重试端口占用。短暂自动重试后，阻塞等待壳传来的下一次重试。"""
+    with selectors.DefaultSelector() as wake:
+        wake.register(retry_fd, selectors.EVENT_READ)
+        remaining = 4
+        while True:
+            try:
+                return LocalHTTPServer(("127.0.0.1", PORT), Handler)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+
+            if remaining:
+                remaining -= 1
+                timeout = 0.5
+            else:
+                print(f"端口 {PORT} 仍被占用，等待 App 请求重试", flush=True)
+                timeout = None
+            if wake.select(timeout):
+                if not os.read(retry_fd, 4096):
+                    raise OSError(errno.EPIPE, "后端重试通道已关闭")
+                remaining = 4
+
+
 if __name__ == "__main__":
     # 安全要求：必须只绑定 127.0.0.1（本机回环），严禁改为 0.0.0.0 或其它地址，
     # 否则局域网内任何设备都能访问本代理并调用 /api115/* 接口，CK 将暴露给网络。
     # 嵌入模式必须保持固定 WebView origin，只绑定 PORT（默认 8090）；
     # 独立命令行模式仍允许候补端口，并同步更新来源白名单。
     _load_persisted_diagnostics()
-    _record_diagnostic("info", "startup", "后端已启动 v%d" % PROXY_VERSION)
     server = None
     actual_port = PORT
-    port_attempts = 1 if os.environ.get("CK115_EMBEDDED") else PORT_FALLBACK_RANGE
-    for candidate in range(PORT, PORT + port_attempts):
+    embedded = bool(os.environ.get("CK115_EMBEDDED"))
+    retry_fd = os.environ.get("CK115_RETRY_FD") if embedded else None
+    port_attempts = 1 if embedded else PORT_FALLBACK_RANGE
+    if retry_fd is not None:
         try:
-            server = LocalHTTPServer(("127.0.0.1", candidate), Handler)
-            actual_port = candidate
-            break
-        except OSError:
-            continue
+            server = _bind_embedded_with_retry(int(retry_fd))
+        except (OSError, ValueError) as exc:
+            print(f"后端无法绑定 127.0.0.1:{PORT}：{exc}", flush=True)
+            sys.exit(1)
+    else:
+        for candidate in range(PORT, PORT + port_attempts):
+            try:
+                server = LocalHTTPServer(("127.0.0.1", candidate), Handler)
+                actual_port = candidate
+                break
+            except OSError:
+                continue
     if server is None:
         print(f"端口 {PORT}~{PORT + port_attempts - 1} 全部被占用，请稍后再试")
         sys.exit(1)
+    _record_diagnostic("info", "startup", "后端已启动 v%d" % PROXY_VERSION)
     if actual_port != PORT:
         ALLOWED_ORIGINS.clear()
         ALLOWED_ORIGINS.update(_build_allowed_origins(actual_port))
