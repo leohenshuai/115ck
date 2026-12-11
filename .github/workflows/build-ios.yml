@@ -3,6 +3,9 @@ permissions:
   contents: read
 on:
   workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
 jobs:
   # 测试与检查（P1-4）：构建前先跑，防止带病打包
   test:
@@ -30,6 +33,7 @@ jobs:
           set -e
           for f in ios/backend/js/*.js ios/backend/sw.js; do node --check "$f"; done
   build:
+    if: github.event_name == 'workflow_dispatch'
     needs: test
     runs-on: macos-15 # 浮动镜像：GitHub 未提供更细的 macos-15 固定标签，升级节奏随 GitHub
     steps:
