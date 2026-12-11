@@ -14,12 +14,15 @@
 #include <pthread.h>
 #include <math.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
 static NSString *gWork;
 static const int kPort = 8090;
+static int gBackendRetryWriteFD = -1;
 /* WebView 来源必须固定为 127.0.0.1:8090：localStorage 按来源隔离。
    未实现密文迁移前不采用候补端口，也不读取遗留 actual_port.txt。 */
 
@@ -31,6 +34,39 @@ static void CKLog(NSString *s) {
     [h seekToEndOfFile];
     [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
     [h closeFile];
+}
+
+/* 两端由本进程持有。主线程只发非阻塞唤醒；Python 线程决定何时重新绑定。 */
+static void CKPrepareBackendRetry(void) {
+    int fds[2];
+    if (pipe(fds) == -1) {
+        CKLog(@"backend retry: pipe unavailable");
+        return;
+    }
+    int flags = fcntl(fds[1], F_GETFL);
+    char descriptor[32];
+    snprintf(descriptor, sizeof descriptor, "%d", fds[0]);
+    if (flags == -1 || fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) == -1 ||
+        setenv("CK115_RETRY_FD", descriptor, 1) == -1) {
+        close(fds[0]);
+        close(fds[1]);
+        CKLog(@"backend retry: setup failed");
+        return;
+    }
+    gBackendRetryWriteFD = fds[1];
+}
+
+static void CKRequestBackendRetry(void) {
+    if (gBackendRetryWriteFD == -1) return;
+    const char wake = 'r';
+    ssize_t result;
+    do {
+        result = write(gBackendRetryWriteFD, &wake, 1);
+    } while (result == -1 && errno == EINTR);
+    // 写满表示已经有待处理的重试请求。
+    if (result == -1 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        CKLog(@"backend retry: wake failed");
+    }
 }
 
 static void SyncBackend(void) {
@@ -746,8 +782,12 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
         self.probing = NO;
         NSString *m;
         if (self.badProof) m = @"后端身份校验失败（口令不匹配）。\n请重启 App；仍然如此请点「查看日志」。";
-        else if (self.foreign) m = @"端口 8090 被其他 App 占用\n（如 ios-mcp），115CK 无法接管。\n请先关闭占用它的服务，再点「重试」。";
-        else m = @"服务未能在 20 秒内启动。\n可点「查看日志」，或重启 App。";
+        else if (self.foreign) {
+            m = gBackendRetryWriteFD >= 0
+                ? @"端口 8090 被其他服务占用。\n请先关闭该服务，再点「重试」。"
+                : @"端口 8090 被其他服务占用。\n请先关闭该服务，再重启 115CK。";
+        }
+        else m = @"服务未能在 20 秒内启动。\n可点「重试」或「查看日志」。";
         [self showSplash:m level:2 buttons:YES];
         CKLog([NSString stringWithFormat:@"probe: gave up (foreign=%d badProof=%d)", self.foreign, self.badProof]);
         return;
@@ -785,7 +825,12 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
     }] resume];
 }
 
-- (void)doRetry { self.reloads = 0; self.heals = 0; [self startProbe]; }
+- (void)doRetry {
+    CKRequestBackendRetry();
+    self.reloads = 0;
+    self.heals = 0;
+    [self startProbe];
+}
 
 - (void)showLog {
     NSString *p = [gWork stringByAppendingPathComponent:@"embedded_boot.log"];
@@ -970,6 +1015,7 @@ static UIColor *CKRGB(int r, int g, int b, CGFloat a) { return [UIColor colorWit
     gBootToken = CKRandHex(32);
     setenv("CK115_BOOT_TOKEN", gBootToken.UTF8String, 1);
     setenv("CK115_EMBEDDED", "1", 1);
+    CKPrepareBackendRetry();
     setenv("HOME", docs.UTF8String, 1);
     setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
     setenv("SSL_CERT_FILE", [gWork stringByAppendingPathComponent:@"cacert.pem"].UTF8String, 1);
