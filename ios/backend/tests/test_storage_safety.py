@@ -39,6 +39,9 @@ class StorageSafetyTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        plaintext = patch.object(self.backend, "ALLOW_CLI_PLAINTEXT_CONFIG", True)
+        plaintext.start()
+        self.addCleanup(plaintext.stop)
         # Fail closed if a future code change accidentally tries any network I/O.
         for target in ("socket.create_connection", "socket.socket.connect",
                        "socket.socket.connect_ex", "socket.socket.bind"):
