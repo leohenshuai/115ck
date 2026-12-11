@@ -43,12 +43,17 @@ static BOOL CKPreparePrivateWorkDirectory(NSString *legacy) {
 
     NSArray<NSString *> *files = @[@".vault.key", @"notify_config.json", @"media_hook_config.json",
         @"auto_job_config.json", @"watch_job_config.json", @"ai_config.json", @"notify_center.db",
-        @"notify_center.db-wal", @"notify_center.db-shm", @"organizer_engine.db",
-        @"organizer_engine.db-wal", @"organizer_engine.db-shm", @"undo_log.json",
+        @"notify_center.db-wal", @"notify_center.db-shm", @"notify_center.db-journal",
+        @"organizer_engine.db", @"organizer_engine.db-wal", @"organizer_engine.db-shm",
+        @"organizer_engine.db-journal", @"undo_log.json",
         @"system_notify_queue.jsonl", @"diagnostic_events.jsonl", @"embedded_boot.log"];
     for (NSString *name in files) {
         NSString *oldPath = [legacy stringByAppendingPathComponent:name];
-        if (![fm fileExistsAtPath:oldPath]) continue;
+        NSError *readError = nil;
+        NSDictionary *attributes = [fm attributesOfItemAtPath:oldPath error:&readError];
+        if (!attributes && [readError.domain isEqualToString:NSCocoaErrorDomain] &&
+            (readError.code == NSFileNoSuchFileError || readError.code == NSFileReadNoSuchFileError)) continue;
+        if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) return NO;
         NSString *newPath = [gWork stringByAppendingPathComponent:name];
         if ([fm fileExistsAtPath:newPath] || ![fm moveItemAtPath:oldPath toPath:newPath error:&error]) {
             NSLog(@"115CK private storage migration failed: %@", name);
