@@ -39,6 +39,10 @@ class StorageSafetyTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        diagnostics = patch.object(self.backend, "DIAGNOSTIC_LOG_FILE",
+                                   str(self.root / "diagnostics.jsonl"))
+        diagnostics.start()
+        self.addCleanup(diagnostics.stop)
         # Fail closed if a future code change accidentally tries any network I/O.
         for target in ("socket.create_connection", "socket.socket.connect",
                        "socket.socket.connect_ex", "socket.socket.bind"):
@@ -258,6 +262,94 @@ class StorageSafetyTests(unittest.TestCase):
                     future.result(timeout=15)
         for i in range(2):
             self.assertEqual(json.loads((self.root / str(i)).read_text()), {"i": i})
+
+    def test_organize_stops_before_remote_work_when_batch_cannot_be_written(self):
+        p = self.backend
+        item = self.organize_fixture()
+        with patch.object(p, "UNDO_LOG_PATH", str(self.root / "undo.json")), \
+                patch.object(p, "_undo_write", return_value=False), \
+                patch.object(p, "_ensure_115_folder") as folder, \
+                patch.object(p, "_115_json") as request:
+            with self.assertRaisesRegex(ValueError, "无法创建整理撤销记录"):
+                p.organize_tmdb_items("", [item], "20", "30", record_failures=False)
+            folder.assert_not_called()
+            request.assert_not_called()
+
+    def organize_fixture(self):
+        return {"fid": "1", "media_type": "movie", "source_cid": "10",
+                "original": "old.mkv", "new_name": "new.mkv", "matched_title": "Fixture"}
+
+    def test_organize_does_not_send_request_when_file_intent_write_fails(self):
+        p = self.backend
+        item = self.organize_fixture()
+        real_write = p._undo_write
+
+        def fail_on_intent(batches):
+            if any(batch.get("items") for batch in batches):
+                return False
+            return real_write(batches)
+
+        with patch.object(p, "UNDO_LOG_PATH", str(self.root / "undo.json")), \
+                patch.object(p, "_undo_write", side_effect=fail_on_intent), \
+                patch.object(p, "_ensure_115_folder", return_value=("21", "Fixture")), \
+                patch.object(p, "_list_115_dir", return_value=[{"fid": "1", "n": "old.mkv"}]), \
+                patch.object(p, "_115_json") as request:
+            result = p.organize_tmdb_items("", [item], "20", "30", record_failures=False)
+            self.assertEqual(result["failed"], 1)
+            self.assertIn("撤销记录", result["results"][0]["message"])
+            request.assert_not_called()
+
+    def test_unknown_remote_result_keeps_intent_even_if_retry_is_rejected(self):
+        p = self.backend
+        for error, retained in ((TimeoutError("fixture timeout"), True),
+                                (p._115MutationRejected("fixture rejection"), False)):
+            with self.subTest(error=error):
+                path = self.root / "undo.json"
+                with patch.object(p, "UNDO_LOG_PATH", str(path)), \
+                        patch.object(p, "_ensure_115_folder", return_value=("21", "Fixture")), \
+                        patch.object(p, "_list_115_dir", return_value=[{"fid": "1", "n": "old.mkv"}]), \
+                        patch.object(p, "_115_json", side_effect=[
+                            error, p._115MutationRejected("fixture second rejection")]) as request, \
+                        patch.object(p, "_locate_115_file", return_value=None), \
+                        patch.object(p.SERVER_STOPPING, "wait", return_value=False):
+                    result = p.organize_tmdb_items("", [self.organize_fixture()], "20", "30",
+                                                   record_failures=False)
+                    self.assertEqual(result["failed"], 1)
+                    self.assertEqual(request.call_count, 2 if retained else 1)
+                    batches = p._read_undo_log()
+                    if retained:
+                        self.assertTrue(result["results"][0]["partial"])
+                        self.assertEqual(batches[0]["items"][0]["partial"], "planned")
+                        with patch.object(p, "_locate_115_file", side_effect=[
+                                None, {"cid": "10", "name": "old.mkv"}]):
+                            undone = p.undo_tmdb_batch("", result["batch_id"])
+                        self.assertEqual(undone["success"], 1)
+                        self.assertEqual(request.call_count, 2)
+                    else:
+                        self.assertEqual(batches, [])
+
+    def test_subtitle_write_requires_a_saved_intent(self):
+        p = self.backend
+        subtitle = {"fid": "2", "original": "old.srt", "suffix": "", "ext": ".srt"}
+        with patch.object(p, "UNDO_LOG_PATH", str(self.root / "undo.json")), \
+                patch.object(p, "_sidecar_subtitles", return_value=[subtitle]), \
+                patch.object(p, "_115_json") as request:
+            batch = p._undo_batch_open()
+            with patch.object(p, "_undo_write", return_value=False):
+                result = p._rename_sidecars("", "10", "old.mkv", "new.mkv", "20",
+                                            undo_batch_id=batch)
+            self.assertEqual(result[0]["state"], 0)
+            self.assertIn("撤销记录", result[0]["message"])
+            request.assert_not_called()
+
+    def test_corrupt_undo_log_is_preserved(self):
+        p = self.backend
+        path = self.root / "undo.json"
+        path.write_text("{invalid", encoding="utf-8")
+        with patch.object(p, "UNDO_LOG_PATH", str(path)):
+            with self.assertRaisesRegex(ValueError, "无法读取整理撤销记录"):
+                p._undo_batch_open()
+        self.assertEqual(path.read_text(encoding="utf-8"), "{invalid")
 
     def test_embedded_fixed_port_and_cli_fallback(self):
         # Execute the actual main block with a fake server, stopping before workers/DB setup.
