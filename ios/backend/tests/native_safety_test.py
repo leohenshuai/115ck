@@ -3,8 +3,13 @@ These tests DO NOT execute Objective-C or Security.framework. Real-device
 Keychain fault injection and launch tests remain required before release.
 Run: python3 tests/native_safety_test.py
 """
+import errno
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import MagicMock, patch
+
+from test_storage_safety import load_backend
 
 SOURCE = (Path(__file__).resolve().parents[2] / 'Sources/main.m').read_text()
 METHOD = SOURCE.split('+ (NSData *)vaultKeyStore:(NSString **)store {', 1)[1].split('\n- (void)userContentController:', 1)[0]
@@ -42,6 +47,12 @@ class NativeSourceGuards(unittest.TestCase):
         self.assertIn('BOOL proof = CKProofOK(r, pn);', SOURCE)
         self.assertIn('if (CKProofOK(hr, self.nonce))', SOURCE)
 
+    def test_retry_wakes_backend_and_probes_again(self):
+        retry = SOURCE.split("- (void)doRetry {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(retry.index("CKRequestBackendRetry();"), retry.index("[self startProbe];"))
+        self.assertIn("O_NONBLOCK", SOURCE)
+        self.assertIn('setenv("CK115_RETRY_FD", descriptor, 1)', SOURCE)
+
     def test_legacy_before_random(self):
         self.assertLess(METHOD.index('NSData *legacy ='), METHOD.index('SecRandomCopyBytes'))
         self.assertIn('st != errSecSuccess && st != errSecItemNotFound', METHOD)
@@ -55,6 +66,48 @@ class NativeSourceGuards(unittest.TestCase):
     def test_conflicting_keys_preserved(self):
         self.assertIn('existing && legacy && ![existing isEqualToData:legacy]', METHOD)
         self.assertIn('return verified;', METHOD)
+
+
+class EmbeddedPortRetry(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.backend = load_backend()
+
+    def test_waits_for_retry_and_binds_only_fixed_port(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        waits = []
+
+        def wait(timeout):
+            waits.append(timeout)
+            if timeout is None:
+                os.write(write_fd, b"r")
+                return [object()]
+            return []
+
+        selector = MagicMock()
+        selector.__enter__.return_value.select.side_effect = wait
+        busy = OSError(errno.EADDRINUSE, "fixture: port busy")
+        server = object()
+        with patch.object(self.backend, "PORT", 8090), \
+                patch.object(self.backend.selectors, "DefaultSelector", return_value=selector), \
+                patch.object(self.backend, "LocalHTTPServer",
+                             side_effect=[busy] * 5 + [server]) as bind, \
+                patch("builtins.print"):
+            self.assertIs(self.backend._bind_embedded_with_retry(read_fd), server)
+        self.assertEqual(waits, [0.5, 0.5, 0.5, 0.5, None])
+        self.assertEqual([call.args[0] for call in bind.call_args_list], [("127.0.0.1", 8090)] * 6)
+
+    def test_errors_other_than_port_conflict_fail_immediately(self):
+        selector = MagicMock()
+        with patch.object(self.backend.selectors, "DefaultSelector", return_value=selector), \
+                patch.object(self.backend, "LocalHTTPServer",
+                             side_effect=OSError(errno.EACCES, "fixture: bind denied")):
+            with self.assertRaises(OSError) as caught:
+                self.backend._bind_embedded_with_retry(12)
+        self.assertEqual(caught.exception.errno, errno.EACCES)
+        selector.__enter__.return_value.select.assert_not_called()
 
 
 class MigrationDecisionModel(unittest.TestCase):
