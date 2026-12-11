@@ -17,6 +17,7 @@
 
 import base64
 import difflib
+import errno
 import http.client
 import hashlib
 import hmac
@@ -26,6 +27,7 @@ import os
 import platform
 import re
 import secrets
+import selectors
 import socket
 import sqlite3
 import sys
@@ -35,6 +37,7 @@ import time
 import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener, urlopen
@@ -3986,6 +3989,10 @@ def _115_raw_with_retry(url, cookie, timeout=60, stage="115 请求", retries=2):
                 raise RuntimeError("backend stopping")
 
 
+class _115MutationRejected(ValueError):
+    """115 明确拒绝写请求。传输中断或无法解析的响应不属于此类。"""
+
+
 def _115_json(url, cookie, form=None, timeout=60, stage="115 请求", retries=None):
     """读取115 JSON；GET类请求遇到瞬时网络故障自动重试，写操作由上层核对状态后重试。"""
     data = urlencode(form).encode("utf-8") if form is not None else None
@@ -4017,6 +4024,8 @@ def _115_json(url, cookie, form=None, timeout=60, stage="115 请求", retries=No
                                    {"seconds": round(_req_elapsed, 1), "attempt": attempt + 1})
             result = json.loads(body.decode("utf-8"))
             if not isinstance(result, dict) or not result.get("state"):
+                explicit_rejection = (isinstance(result, dict) and
+                                      result.get("state") in (False, 0))
                 result = result if isinstance(result, dict) else {}
                 message = next((result.get(key) for key in
                                 ("message", "error_msg", "msg", "error", "errno")
@@ -4025,6 +4034,8 @@ def _115_json(url, cookie, form=None, timeout=60, stage="115 请求", retries=No
                              if result.get(key) not in (None, "", 0, "0")), None)
                 if code is not None and str(code) not in str(message):
                     message = "%s（错误码 %s）" % (message, code)
+                if form is not None and explicit_rejection:
+                    raise _115MutationRejected(str(message)[:180])
                 raise ValueError(str(message)[:180])
             return result
         except Exception as exc:
@@ -4039,7 +4050,9 @@ def _115_json(url, cookie, form=None, timeout=60, stage="115 请求", retries=No
                         {"cid": getattr(SCAN_JOB_CONTEXT, "cid", ""),
                          "path": getattr(SCAN_JOB_CONTEXT, "path", ""),
                          "attempt": attempt + 1, "timeout_seconds": timeout})
-                raise ValueError(failure[:240])
+                if isinstance(exc, _115MutationRejected) and attempt == 0:
+                    raise _115MutationRejected(failure[:240]) from exc
+                raise ValueError(failure[:240]) from exc
             delay = (1.5, 3.0, 6.0)[attempt]
             retry_message = ("%s连接中断：%s；%s秒后开始第%d/%d次请求" %
                              (stage, reason, delay, attempt + 2, retries + 1))
@@ -4058,9 +4071,15 @@ def _115_json(url, cookie, form=None, timeout=60, stage="115 请求", retries=No
 
 def _run_115_mutation(stage, action, verify=None, retries=2):
     """写操作仅在复核尚未完成后重试，避免响应丢失导致重复改名或移动。"""
-    for attempt in range(max(0, min(int(retries), 3)) + 1):
+    retries = max(0, min(int(retries), 3))
+    for attempt in range(retries + 1):
         try:
             return action()
+        except _115MutationRejected as exc:
+            if attempt == 0:
+                raise
+            # 后一次被拒绝，不能证明前一次中断的请求没有执行。
+            raise ValueError("%s结果未确认：%s" % (stage, str(exc)[:160])) from exc
         except Exception as exc:
             if not _is_transient_network_error(exc):
                 raise ValueError("%s失败：%s" % (stage, str(exc)[:180]))
@@ -5251,7 +5270,7 @@ def _filtered_subtitle_suffix(suffix, keep_language=True, keep_type=True):
 
 
 def _rename_sidecars(cookie, source_cid, original_video, new_video, target_cid=None,
-                     keep_language=True, keep_type=True):
+                     keep_language=True, keep_type=True, undo_batch_id=None):
     """让字幕跟随视频重命名，并可一起移动；单个字幕失败不影响其它字幕。"""
     new_stem = os.path.splitext(os.path.basename(str(new_video or "")))[0]
     results = []
@@ -5266,25 +5285,42 @@ def _rename_sidecars(cookie, source_cid, original_video, new_video, target_cid=N
     for sub in subs:
         suffix = _filtered_subtitle_suffix(sub["suffix"], keep_language, keep_type)
         new_name = _safe_media_name(new_stem + suffix + sub["ext"])
+        fid = sub["fid"]
+        need_rename = new_name != sub["original"]
+        need_move = target_cid is not None and str(target_cid) != str(source_cid)
+        planned = False
+        renamed = False
         try:
             if not new_name or len(new_name) > 255:
                 raise ValueError("字幕目标文件名无效")
-            if new_name != sub["original"]:
+            if undo_batch_id is not None and (need_rename or need_move):
+                _undo_batch_add(undo_batch_id, [{
+                    "fid": fid, "original": sub["original"], "new_name": new_name,
+                    "source_cid": str(source_cid), "target_cid": str(target_cid or source_cid),
+                    "partial": "planned",
+                }])
+                planned = True
+            if need_rename:
                 _run_115_mutation(
                     "重命名字幕",
                     lambda: _115_json("https://webapi.115.com/files/batch_rename", cookie,
-                                      {"files_new_name[%s]" % sub["fid"]: new_name},
+                                      {"files_new_name[%s]" % fid: new_name},
                                       timeout=30, stage="重命名字幕"), retries=2)
-            if target_cid is not None:
+                renamed = True
+            if need_move:
                 _run_115_mutation(
                     "移动字幕",
                     lambda: _115_json("https://webapi.115.com/files/move", cookie,
                                       {"fid[0]": sub["fid"], "pid": str(target_cid)},
                                       timeout=30, stage="移动字幕"), retries=2)
-            results.append({"fid": sub["fid"], "state": 1, "original": sub["original"],
+            results.append({"fid": fid, "state": 1, "original": sub["original"],
                             "new_name": new_name, "target_cid": str(target_cid or "")})
+            if planned:
+                results[-1]["undo_planned"] = True
         except Exception as exc:
-            results.append({"fid": sub["fid"], "state": 0, "original": sub["original"],
+            if planned and not renamed and isinstance(exc, _115MutationRejected):
+                _undo_batch_retract(undo_batch_id, fid, "planned")
+            results.append({"fid": fid, "state": 0, "original": sub["original"],
                             "new_name": new_name, "message": str(exc)[:140]})
     return results
 
@@ -5574,7 +5610,8 @@ def _trash_115_entries(cookie, cids):
     _115_json("https://webapi.115.com/rb/delete", cookie, form, timeout=30)
 
 
-def _cleanup_empty_source_dirs(cookie, source_cids, protected_cids, keep_roots=None):
+def _cleanup_empty_source_dirs(cookie, source_cids, protected_cids, keep_roots=None,
+                               before_trash=None):
     """整理完成后把腾空的旧文件夹移入回收站，并自下而上清理同样腾空的祖先目录。
     只删完全为空的目录；受保护目录（待整理目录根、媒体库根）与根目录永不删除。
     单个目录失败只记为失败项，不影响其它目录和整理结果本身。"""
@@ -5620,6 +5657,8 @@ def _cleanup_empty_source_dirs(cookie, source_cids, protected_cids, keep_roots=N
                 _record_diagnostic("info", "cleanup", "目录仍有内容，已跳过清理",
                                    {"cid": cid, "path": full_path})
                 continue
+            if before_trash is not None:
+                before_trash({"cid": cid, "name": name or cid, "path": full_path})
             try:
                 _trash_115_entries(cookie, [cid])
             except Exception:
@@ -5655,15 +5694,32 @@ def _ensure_path(cookie, path):
 UNDO_LOG_PATH = os.path.join(BASE_DIR, "undo_log.json")
 UNDO_LOG_LIMIT = 20
 UNDO_LOCK = threading.Lock()
+UNDO_OPERATION_LOCK = threading.Lock()
+
+
+def _exclusive_undo_operation(action):
+    @wraps(action)
+    def run(*args, **kwargs):
+        if not UNDO_OPERATION_LOCK.acquire(blocking=False):
+            raise ValueError("正在整理或撤销，请等待当前操作结束")
+        try:
+            return action(*args, **kwargs)
+        finally:
+            UNDO_OPERATION_LOCK.release()
+    return run
 
 
 def _read_undo_log():
     try:
         with open(UNDO_LOG_PATH, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, list) else []
-    except Exception:
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError) as exc:
+        raise ValueError("无法读取整理撤销记录，请保留原文件并检查存储") from exc
+    if not isinstance(data, list) or any(not isinstance(batch, dict) for batch in data):
+        raise ValueError("整理撤销记录格式无效，请保留原文件")
+    return data
 
 
 def _append_undo_batch(items, deleted_dirs=None, created_dirs=None):
@@ -5695,34 +5751,34 @@ def _undo_batch_open(created_dirs=None):
     with UNDO_LOCK:
         batches = _read_undo_log()
         batches.append(batch)
-        batches = batches[-UNDO_LOG_LIMIT:]
+        closed = [b for b in batches if not b.get("open")]
+        retained = {id(b) for b in closed[-UNDO_LOG_LIMIT:]}
+        batches = [b for b in batches if b.get("open") or id(b) in retained]
         if not _undo_write(batches):
-            return ""
+            raise ValueError("无法创建整理撤销记录，已停止整理")
     return batch["batch_id"]
 
 
 def _undo_write(batches):
     try:
-        tmp_path = UNDO_LOG_PATH + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(batches, fh, ensure_ascii=False)
-        os.replace(tmp_path, UNDO_LOG_PATH)
+        save_secret_config(UNDO_LOG_PATH, batches)
         return True
-    except OSError:
+    except OSError as exc:
+        _swallow("undo-write", exc)
         return False
 
 
-def _undo_batch_add(batch_id, entries):
-    """向已打开的批次追加撤销项；批次不存在（已被淘汰）时静默忽略。"""
-    if not batch_id or not entries:
-        return
+def _undo_batch_add(batch_id, entries, field="items"):
+    """写入预备撤销项。调用方成功写入后才能发出远端请求。"""
     with UNDO_LOCK:
         batches = _read_undo_log()
-        for b in reversed(batches):
-            if b.get("batch_id") == batch_id:
-                b.setdefault("items", []).extend(entries)
-                _undo_write(batches)
+        for batch in reversed(batches):
+            if batch_id and batch.get("batch_id") == batch_id and batch.get("open"):
+                batch.setdefault(field, []).extend(entries)
+                if not _undo_write(batches):
+                    raise ValueError("无法保存整理撤销记录，已停止本项操作")
                 return
+    raise ValueError("找不到可写入的整理撤销批次，已停止本项操作")
 
 
 def _undo_batch_retract(batch_id, fid, marker):
@@ -5738,52 +5794,32 @@ def _undo_batch_retract(batch_id, fid, marker):
                     if items[i].get("fid") == fid and items[i].get("partial") == marker:
                         del items[i]
                         break
-                _undo_write(batches)
-                return
+                return _undo_write(batches)
+    return False
 
 
-def _undo_batch_mark(batch_id, done_fids):
-    """标记已完整成功的项，供收尾时清掉多余的 planned 标记。"""
-    if not batch_id:
-        return
-    with UNDO_LOCK:
-        batches = _read_undo_log()
-        for b in reversed(batches):
-            if b.get("batch_id") == batch_id:
-                for it in b.get("items") or []:
-                    if str(it.get("fid")) in done_fids:
-                        it["_ok"] = True
-                _undo_write(batches)
-                return
-
-
-def _undo_batch_close(batch_id, deleted_dirs=None, created_dirs=None):
-    """整理结束：补写被清理的空目录和新建目录；空批次直接丢弃。返回批次 id 或空串。"""
+def _undo_batch_close(batch_id, done_fids):
+    """关闭批次。保留未确认的意图，也保留在规划期间创建的空目录。"""
     if not batch_id:
         return ""
     with UNDO_LOCK:
         batches = _read_undo_log()
-        for i, b in enumerate(batches):
-            if b.get("batch_id") != batch_id:
+        for batch in batches:
+            if batch.get("batch_id") != batch_id:
                 continue
-            if not b.get("items"):
-                del batches[i]
+            if not batch.get("items") and not batch.get("created_dirs"):
+                batches.remove(batch)
                 _undo_write(batches)
                 return ""
-            b["deleted_dirs"] = deleted_dirs or []
-            if created_dirs is not None:
-                b["created_dirs"] = created_dirs
-            b.pop("open", None)
-            # 批次正常收尾：成功项的"意图登记"标记已无意义，去掉；
-            # 失败项（改名成功或已登记但没完成）保留 partial，供用户识别。
-            for it in b.get("items") or []:
-                if it.get("partial") == "planned" and it.get("_ok"):
-                    it.pop("partial", None)
-                it.pop("_ok", None)
+            batch.pop("open", None)
+            for item in batch.get("items") or []:
+                if str(item.get("fid")) in done_fids:
+                    item.pop("partial", None)
+                item.pop("_ok", None)
+            # 写入失败时，先前的预写记录依然可用。
             _undo_write(batches)
             return batch_id
     return ""
-
 
 
 def list_undo_batches(limit=20):
@@ -5802,6 +5838,7 @@ def list_undo_batches(limit=20):
     return {"state": 1, "batches": out}
 
 
+@_exclusive_undo_operation
 def undo_tmdb_batch(cookie, batch_id=""):
     """撤销一批整理：逐项移回来源目录并改回原名；失败项跳过并汇总。"""
     with UNDO_LOCK:
@@ -5830,6 +5867,16 @@ def undo_tmdb_batch(cookie, batch_id=""):
         try:
             if not re.fullmatch(r"\d{1,20}", fid) or not re.fullmatch(r"\d{1,20}", source_cid):
                 raise ValueError("记录缺少文件 id 或来源目录，无法撤销")
+            if entry.get("partial") == "planned":
+                target_cid = str(entry.get("target_cid") or "")
+                current = _locate_115_file(cookie, fid, [target_cid])
+                source = repaired.get(source_cid, source_cid)
+                current = current or _locate_115_file(cookie, fid, [source])
+                if not current or current.get("name") not in (original, new_name):
+                    raise ValueError("无法确认文件仍处于本批次的整理状态，请先核对网盘")
+                if current.get("cid") == source and current.get("name") == original:
+                    details.append({"fid": fid, "state": 1, "name": original})
+                    continue
             try:
                 _115_json("https://webapi.115.com/files/move", cookie,
                           {"fid[0]": fid, "pid": repaired.get(source_cid, source_cid)}, timeout=30)
@@ -5882,13 +5929,8 @@ def undo_tmdb_batch(cookie, batch_id=""):
                     kept.append(candidate)
             else:
                 kept.append(candidate)
-        try:
-            tmp_path = UNDO_LOG_PATH + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                json.dump(kept, fh, ensure_ascii=False)
-            os.replace(tmp_path, UNDO_LOG_PATH)
-        except OSError:
-            pass
+        if not _undo_write(kept):
+            raise ValueError("撤销已执行，但无法更新撤销记录，请检查存储后核对")
     return {"state": 1, "batch_id": batch.get("batch_id"), "time": batch.get("time"),
             "details": details,
             "success": sum(1 for d in details if d["state"]),
@@ -5911,6 +5953,7 @@ def _cancelled_result(message="任务已取消"):
     return {"state": 0, "cancelled": True, "success": 0, "failed": 0, "message": message}
 
 
+@_exclusive_undo_operation
 def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
                         movie_folder_template=DEFAULT_MEDIA_FOLDER_TEMPLATE,
                         tv_folder_template=DEFAULT_MEDIA_FOLDER_TEMPLATE,
@@ -5942,12 +5985,10 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
             if fid in location_cache[cid]:
                 return {"cid": cid, "name": location_cache[cid][fid]}
         return None
-    undo_items = []
-    undo_batch_id = ""
-    partial_recorded = set()  # 已在执行过程中写入撤销批次的主文件 fid
-    renamed_ok = {}           # 已真正改名成功的 fid
-    planned_only = set()      # 只写了"意图登记"、没有走完整流程的 fid(收尾时据 _ok 清理)
-    created_dirs = {}
+    undo_batch_id = _undo_batch_open() if items else ""
+    partial_recorded = set()
+    done_undo_fids = set()
+    created_dirs = set()
     moved_source_cids = set()  # 成功移出的来源目录，整理完成后做空目录清理
     failure_context = {
         "movie_cid": str(movie_cid or ""), "tv_cid": str(tv_cid or ""),
@@ -6018,8 +6059,11 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
             target_cid, merged_with = cached
             folder_events = [{"kind": "media_folder", "created": not bool(merged_with),
                               "name": merged_with or library_name, "cid": target_cid}]
-            if not merged_with:
-                created_dirs[str(target_cid)] = {"cid": str(target_cid), "name": library_name, "depth": 1}
+            if not merged_with and str(target_cid) not in created_dirs:
+                _undo_batch_add(undo_batch_id, [
+                    {"cid": str(target_cid), "name": library_name, "depth": 1}
+                ], field="created_dirs")
+                created_dirs.add(str(target_cid))
             season_name = ""
             if item["media_type"] in ("tv", "anime"):
                 season_name = _render_name_template(season_folder_template, folder_values)
@@ -6029,8 +6073,11 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
                 season_cid, existing_season = folder_cache[skey]
                 folder_events.append({"kind": "season_folder", "created": not bool(existing_season),
                                       "name": existing_season or season_name, "cid": season_cid})
-                if not existing_season:
-                    created_dirs[str(season_cid)] = {"cid": str(season_cid), "name": season_name, "depth": 2}
+                if not existing_season and str(season_cid) not in created_dirs:
+                    _undo_batch_add(undo_batch_id, [
+                        {"cid": str(season_cid), "name": season_name, "depth": 2}
+                    ], field="created_dirs")
+                    created_dirs.add(str(season_cid))
                 target_cid = season_cid
             source_cid = str(item.get("source_cid") or "")
             # 普通新任务先查扫描阶段已经缓存的来源目录；只有来源中不存在时
@@ -6060,18 +6107,16 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
     def execute_plan(plan):
         fid, target_cid, source_cid = plan["fid"], plan["target_cid"], plan["source_cid"]
         new_name, original = plan["new_name"], plan["original"]
-        valid_source = bool(re.fullmatch(r"\d{1,20}", source_cid))
-        # 预写日志（先记后做）：进程可能恰好死在"115 已执行、记录未写"之间，
-        # 那样文件被动过却无法撤销。所以动手之前先把意图落盘；115 明确拒绝时再撤回。
-        # 撤销是"把文件移回来源目录并改回原名"，对没真正动过的文件重复执行是无害的。
         need_rename = new_name != original and plan["current_name"] != new_name
         need_move = plan["current_cid"] != str(target_cid)
-        if valid_source and (need_rename or need_move):
+        renamed = False
+        if need_rename or need_move:
+            if not re.fullmatch(r"\d{1,20}", source_cid):
+                raise ValueError("缺少可用于撤销的来源目录，已停止本项操作")
             _undo_batch_add(undo_batch_id, [{
                 "fid": fid, "original": original, "new_name": new_name,
                 "source_cid": source_cid, "target_cid": target_cid, "partial": "planned"}])
             partial_recorded.add(fid)
-            planned_only.add(fid)
         try:
             if need_rename:
                 _run_115_mutation(
@@ -6081,7 +6126,7 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
                                       stage="重命名视频"),
                     verify=lambda: ((_locate_115_file(cookie, fid, [target_cid, source_cid]) or {})
                                     .get("name") == new_name), retries=2)
-                renamed_ok[fid] = True
+                renamed = True
             if need_move:
                 _run_115_mutation(
                     "移动视频",
@@ -6090,17 +6135,17 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
                                       stage="移动视频"),
                     verify=lambda: ((_locate_115_file(cookie, fid, [target_cid]) or {})
                                     .get("cid") == str(target_cid)), retries=2)
-        except Exception:
-            # 什么都没真正改动（第一步就失败）才撤回登记；已改名则保留，供用户撤销。
-            if valid_source and not renamed_ok.get(fid):
-                _undo_batch_retract(undo_batch_id, fid, "planned")
+        except _115MutationRejected:
+            # 第一个请求被明确拒绝才撤回，超时等未知结果保留预写记录。
+            if not renamed and _undo_batch_retract(undo_batch_id, fid, "planned"):
                 partial_recorded.discard(fid)
             raise
         if not include_subtitles:
             return []
         try:
             return _rename_sidecars(cookie, source_cid, original, new_name, target_cid,
-                                    subtitle_keep_language, subtitle_keep_type)
+                                    subtitle_keep_language, subtitle_keep_type,
+                                    undo_batch_id=undo_batch_id)
         except Exception as exc:  # 视频已移动成功，字幕问题不得让它变成失败
             return [{"fid": "", "state": 0, "original": original, "new_name": "",
                      "message": "字幕整理异常：" + str(exc)[:100]}]
@@ -6112,16 +6157,16 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
                                     "message": "已取消，未执行", "cancelled": True}
         plans = []
     if plans:
-        undo_batch_id = _undo_batch_open()
         cancel_issued = False
+        completed = 0
         with ThreadPoolExecutor(max_workers=min(max(1, int(workers or 1)), 4)) as pool:
             future_map = {pool.submit(execute_plan, plan): plan for plan in plans}
             for future in as_completed(future_map):
-                _done_now = sum(1 for f in future_map if f.done())
-                _auto_touch("正在重命名并移动（已处理 %d/%d）" % (_done_now, len(future_map)))
+                completed += 1
+                _auto_touch("正在重命名并移动（已处理 %d/%d）" % (completed, len(future_map)))
                 if progress_cb:
                     try:
-                        progress_cb("execute", _done_now, len(future_map))
+                        progress_cb("execute", completed, len(future_map))
                     except Exception as _e:
                         _swallow("execute_plan:13", _e)
                 # 每完成一个就检查一次是否被取消；一旦发现，把还没真正开始
@@ -6147,25 +6192,17 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
                         failure_id = _save_failure_record(
                             item, "organize", str(exc), failure_source, failure_context,
                             _failure_id_for(item))
-                    note = "（已改名但未能移动，可在撤销里恢复原名）" if fid in partial_recorded else ""
+                    note = "（操作可能已生效，可在撤销里核对）" if fid in partial_recorded else ""
                     results[idx] = {"fid": fid, "state": 0, "message": str(exc)[:300] + note,
                                     "failure_id": failure_id, "partial": fid in partial_recorded}
                     continue
-                if re.fullmatch(r"\d{1,20}", source_cid):
-                    moved_source_cids.add(source_cid)
-                    new_entries = []
-                    if fid not in partial_recorded:
-                        new_entries.append({"fid": fid, "original": plan["original"],
-                                            "new_name": plan["new_name"],
-                                            "source_cid": source_cid, "target_cid": target_cid})
-                    for sub_result in subtitle_results:
-                        if sub_result.get("state"):
-                            new_entries.append({"fid": sub_result["fid"],
-                                                "original": sub_result["original"],
-                                                "new_name": sub_result["new_name"],
-                                                "source_cid": source_cid, "target_cid": target_cid})
-                    undo_items.extend(new_entries)
-                    _undo_batch_add(undo_batch_id, new_entries)
+                if fid in partial_recorded:
+                    done_undo_fids.add(fid)
+                    if plan["current_cid"] == source_cid and str(target_cid) != source_cid:
+                        moved_source_cids.add(source_cid)
+                for sub_result in subtitle_results:
+                    if sub_result.pop("undo_planned", False):
+                        done_undo_fids.add(sub_result["fid"])
                 results[idx] = {"fid": fid, "state": 1, "new_name": plan["new_name"],
                                 "target_cid": target_cid, "moved_only": plan["moved_only"],
                                 "merged": plan["merged_with"] or "", "media_type": item["media_type"],
@@ -6188,14 +6225,10 @@ def organize_tmdb_items(cookie, items, movie_cid, tv_cid, anime_cid=None,
     cleanup = []
     if moved_source_cids:
         protected = [movie_cid, tv_cid, anime_cid or ""] + list(keep_cids or [])
-        cleanup = _cleanup_empty_source_dirs(cookie, sorted(moved_source_cids), protected,
-                                             keep_roots=list(keep_cids or []))
-    deleted_dirs = [{"cid": c["cid"], "path": c["path"], "name": c["name"]}
-                    for c in cleanup if c.get("state")]
-    if undo_batch_id and planned_only:
-        done = {r["fid"] for r in results if r.get("state")}
-        _undo_batch_mark(undo_batch_id, done)
-    batch_id = _undo_batch_close(undo_batch_id, deleted_dirs, list(created_dirs.values()))
+        cleanup = _cleanup_empty_source_dirs(
+            cookie, sorted(moved_source_cids), protected, keep_roots=list(keep_cids or []),
+            before_trash=lambda entry: _undo_batch_add(undo_batch_id, [entry], field="deleted_dirs"))
+    batch_id = _undo_batch_close(undo_batch_id, done_undo_fids)
     cancelled_count = sum(1 for x in results if x.get("cancelled"))
     _record_diagnostic("info", "organize_timing", "整理耗时统计", {
         "items": len(items), "locate_folders_s": round(_phase1_seconds, 1),
@@ -7998,26 +8031,59 @@ class Handler(BaseHTTPRequestHandler):
             self._send(f.read(), ctype)
 
 
+def _bind_embedded_with_retry(retry_fd):
+    """只重试端口占用。短暂自动重试后，阻塞等待壳传来的下一次重试。"""
+    with selectors.DefaultSelector() as wake:
+        wake.register(retry_fd, selectors.EVENT_READ)
+        remaining = 4
+        while True:
+            try:
+                return LocalHTTPServer(("127.0.0.1", PORT), Handler)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+
+            if remaining:
+                remaining -= 1
+                timeout = 0.5
+            else:
+                print(f"端口 {PORT} 仍被占用，等待 App 请求重试", flush=True)
+                timeout = None
+            if wake.select(timeout):
+                if not os.read(retry_fd, 4096):
+                    raise OSError(errno.EPIPE, "后端重试通道已关闭")
+                remaining = 4
+
+
 if __name__ == "__main__":
     # 安全要求：必须只绑定 127.0.0.1（本机回环），严禁改为 0.0.0.0 或其它地址，
     # 否则局域网内任何设备都能访问本代理并调用 /api115/* 接口，CK 将暴露给网络。
     # 嵌入模式必须保持固定 WebView origin，只绑定 PORT（默认 8090）；
     # 独立命令行模式仍允许候补端口，并同步更新来源白名单。
     _load_persisted_diagnostics()
-    _record_diagnostic("info", "startup", "后端已启动 v%d" % PROXY_VERSION)
     server = None
     actual_port = PORT
-    port_attempts = 1 if os.environ.get("CK115_EMBEDDED") else PORT_FALLBACK_RANGE
-    for candidate in range(PORT, PORT + port_attempts):
+    embedded = bool(os.environ.get("CK115_EMBEDDED"))
+    retry_fd = os.environ.get("CK115_RETRY_FD") if embedded else None
+    port_attempts = 1 if embedded else PORT_FALLBACK_RANGE
+    if retry_fd is not None:
         try:
-            server = LocalHTTPServer(("127.0.0.1", candidate), Handler)
-            actual_port = candidate
-            break
-        except OSError:
-            continue
+            server = _bind_embedded_with_retry(int(retry_fd))
+        except (OSError, ValueError) as exc:
+            print(f"后端无法绑定 127.0.0.1:{PORT}：{exc}", flush=True)
+            sys.exit(1)
+    else:
+        for candidate in range(PORT, PORT + port_attempts):
+            try:
+                server = LocalHTTPServer(("127.0.0.1", candidate), Handler)
+                actual_port = candidate
+                break
+            except OSError:
+                continue
     if server is None:
         print(f"端口 {PORT}~{PORT + port_attempts - 1} 全部被占用，请稍后再试")
         sys.exit(1)
+    _record_diagnostic("info", "startup", "后端已启动 v%d" % PROXY_VERSION)
     if actual_port != PORT:
         ALLOWED_ORIGINS.clear()
         ALLOWED_ORIGINS.update(_build_allowed_origins(actual_port))
