@@ -54,7 +54,8 @@
   <div class="data-io">
     <button class="btn-ghost" id="exportDataBtn" type="button">⬇ 导出全部设置与数据</button>
     <button class="btn-ghost" id="importDataBtn" type="button">⬆ 导入设置与数据</button>
-    <button class="btn-ghost" id="exportDiagnosticBtn" type="button">🧰 一键导出故障包</button>
+    <button class="btn-ghost" id="exportDiagnosticBtn" type="button">导出脱敏故障包</button>
+    <button class="btn-ghost" id="exportDiagnosticDetailBtn" type="button">预览详细故障包</button>
     <input type="file" id="importDataFile" accept="application/json,.json" style="display:none">
   </div>
   <div class="hero-sub">实现参考 ChenyangGao 的 qrcode_cookie_115</div>
@@ -329,6 +330,7 @@
         <option value="wecom">企业微信群机器人</option>
 <option value="system">系统通知(本机,App 在运行时有效)</option>
       </select>
+      <label class="setting-switch-row"><span class="setting-copy"><span class="setting-title">允许第三方推送发送整理详情</span><span class="setting-desc">默认只发送状态。开启后，WxPusher 或企业微信可能收到文件名、目录和链接。</span></span><input type="checkbox" id="tmdbNotifyExternalDetails"><span class="ios-switch"></span></label>
       <div id="tmdbSptFields">
         <div class="form-label">WxPusher SPT 令牌</div>
         <input type="password" id="tmdbNotifySpt" autocomplete="off" placeholder="SPT_...">
@@ -378,7 +380,7 @@
       <input type="text" id="aiModel" autocomplete="off" placeholder="gpt-4o-mini / deepseek-chat / qwen-plus">
       <div class="form-label">采信门槛（AI 自评置信度，0.3~0.95）</div>
       <input type="number" id="aiMinConf" min="0.3" max="0.95" step="0.05" value="0.7">
-      <div class="tmdb-filter-note">只把文件名和所在目录最后两级名称发给模型，不发送 CK、完整路径或 TMDB 凭据；同一文件名的结果缓存 30 天，每轮最多调用 200 次，连续失败 3 次本轮自动停用。AI 识别出的条目会带「AI」标记，置信度不足的仍进入待确认。密钥只保存在本机后端。</div>
+      <div class="tmdb-filter-note">通过 HTTPS 把文件名和所在目录最后两级名称发给你配置的模型服务，不发送 CK、完整路径或 TMDB 凭据；同一文件名的结果缓存 30 天，每轮最多调用 200 次，连续失败 3 次本轮自动停用。AI 识别出的条目会带「AI」标记，置信度不足的仍进入待确认。密钥只保存在本机后端。</div>
       <div class="settings-actions"><button class="btn-primary" id="aiSaveBtn" type="button">保存设置</button><button class="btn-ghost" id="aiTestBtn" type="button">测试识别</button></div>
       <div class="form-label">自定义测试文件名（可选，每行一个；留空用内置 8 条乱命名样例）</div>
       <textarea id="aiTestSamples" rows="3" style="width:100%;box-sizing:border-box" placeholder="把你库里识别不出来的文件名粘贴到这里"></textarea>
@@ -394,6 +396,7 @@
       </div>
       <div class="form-label">刷新通知地址</div>
       <input type="text" id="mediaHookUrl" autocomplete="off" placeholder="https://drivemby.inch.red/api/hooks/refresh">
+      <div class="tmdb-filter-note">启用后会向此 HTTPS 服务发送需刷新的媒体目录路径；填写了盘符时也会发送盘符。</div>
       <div class="form-label">API 令牌</div>
       <input type="password" id="mediaHookToken" autocomplete="off" placeholder="在媒体库「创建令牌」后粘贴">
       <div class="form-label">网盘 ID（可选，多网盘时填写）</div>
