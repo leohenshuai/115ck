@@ -3,6 +3,9 @@ permissions:
   contents: read
 on:
   workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
 jobs:
   # 测试与检查（P1-4）：构建前先跑，防止带病打包
   test:
@@ -21,7 +24,7 @@ jobs:
         working-directory: ios/backend
         run: |
           set -e
-          for t in tests/smoke_test.py tests/handshake_test.py tests/episode_test.py tests/folder_memory_test.py tests/retry_test.py tests/native_safety_test.py tests/test_storage_safety.py tests/test_secret_scan.py; do
+          for t in tests/smoke_test.py tests/handshake_test.py tests/episode_test.py tests/folder_memory_test.py tests/retry_test.py tests/native_safety_test.py tests/test_storage_safety.py tests/test_secret_scan.py tests/test_privacy.py; do
             echo "== $t"
             python3 "$t"
           done
@@ -30,6 +33,7 @@ jobs:
           set -e
           for f in ios/backend/js/*.js ios/backend/sw.js; do node --check "$f"; done
   build:
+    if: github.event_name == 'workflow_dispatch'
     needs: test
     runs-on: macos-15 # 浮动镜像：GitHub 未提供更细的 macos-15 固定标签，升级节奏随 GitHub
     steps:
