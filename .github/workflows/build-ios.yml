@@ -34,7 +34,7 @@ jobs:
           for f in ios/backend/js/*.js ios/backend/sw.js; do node --check "$f"; done
   build:
     # 显式候选分支仍可诊断原生编译问题，回归结果另列在同一次运行。
-    if: ${{ !cancelled() && ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/ios-')) || (github.event_name != 'pull_request' && needs.test.result == 'success')) }}
+    if: ${{ !cancelled() && ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/ios-')) || (github.event_name == 'pull_request' && github.head_ref == 'release/ios-next' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && needs.test.result == 'success')) }}
     needs: test
     runs-on: macos-15 # 浮动镜像：GitHub 未提供更细的 macos-15 固定标签，升级节奏随 GitHub
     steps:
