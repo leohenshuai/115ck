@@ -74,7 +74,8 @@ for f in refs:
         ok = subprocess.run(["node", "--check", os.path.join(BACK, f)], capture_output=True).returncode == 0
         check("JS 语法 " + f, ok)
 
-vault_tests = subprocess.run(["node", "--test", os.path.join(HERE, "vault_migration.test.cjs")],
+vault_tests = subprocess.run(["node", "--test", os.path.join(HERE, "vault_migration.test.cjs"),
+                              os.path.join(HERE, "vault_face.test.cjs")],
                              capture_output=True, text=True, timeout=30)
 print(vault_tests.stdout + vault_tests.stderr, end="")
 check("CK 保险库迁移回归", vault_tests.returncode == 0)

@@ -464,7 +464,7 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
 @end
 
 @implementation CKAuth
-+ (NSData *)vaultKeyStore:(NSString **)store {
++ (NSData *)vaultKeyStore:(NSString **)store allowCreate:(BOOL)allowCreate {
     @synchronized(self) {
         if (store) *store = @"keychain-error";
         NSString *svc = @"com.leohenshuai.ck115.vault";
@@ -486,6 +486,7 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
         };
         OSStatus st = errSecSuccess;
         NSData *existing = readKey(&st);
+        CKLog([NSString stringWithFormat:@"vault-diag: keychain-read %d", (int)st]);
         // 权限/锁屏/临时错误不等于「无条目」，不得因此生成替代密钥。
         if (st != errSecSuccess && st != errSecItemNotFound) {
             CKLog([NSString stringWithFormat:@"vault: Keychain read unavailable status=%d; legacy file untouched", (int)st]);
@@ -497,9 +498,12 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
         }
         NSFileManager *fm = NSFileManager.defaultManager;
         NSString *fp = [gWork stringByAppendingPathComponent:@".vault.key"];
-        BOOL hasLegacy = [fm fileExistsAtPath:fp];
-        NSData *legacy = hasLegacy ? [NSData dataWithContentsOfFile:fp] : nil;
-        if (hasLegacy && legacy.length != 32) {
+        NSError *legacyError = nil;
+        NSData *legacy = [NSData dataWithContentsOfFile:fp options:0 error:&legacyError];
+        BOOL hasLegacy = legacy != nil;
+        BOOL legacyAbsent = [legacyError.domain isEqualToString:NSCocoaErrorDomain] &&
+            (legacyError.code == NSFileNoSuchFileError || legacyError.code == NSFileReadNoSuchFileError);
+        if ((!hasLegacy && !legacyAbsent) || (hasLegacy && legacy.length != 32)) {
             CKLog(@"vault: legacy key unreadable or invalid; preserved");
             return nil;
         }
@@ -509,6 +513,11 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
         }
         NSData *candidate = existing ?: legacy;
         if (!candidate) {
+            if (!allowCreate) {
+                if (store) *store = @"key-missing";
+                CKLog(@"vault-diag: missing-no-create");
+                return nil;
+            }
             uint8_t buf[32];
             if (SecRandomCopyBytes(kSecRandomDefault, sizeof buf, buf) != errSecSuccess) return nil;
             candidate = [NSData dataWithBytes:buf length:sizeof buf];
@@ -540,6 +549,7 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
                 CKLog(@"vault: legacy key migrated, read-back verified, legacy file removed");
             }
         }
+        CKLog(existing ? @"vault-diag: reused" : (hasLegacy ? @"vault-diag: migrated" : @"vault-diag: created"));
         if (store) *store = @"keychain";
         return verified;
     }
@@ -547,14 +557,27 @@ static BOOL CKTrustedMessage(WKScriptMessage *m) {
 
 - (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m replyHandler:(void (^)(id, NSString *))reply {
     if (!CKTrustedMessage(m)) { reply(@{ @"err": @"页面未通过身份校验" }, nil); return; }
-    NSString *op = [m.body isKindOfClass:NSDictionary.class] ? m.body[@"op"] : nil;
-    if (![op isEqualToString:@"key"]) { reply(@{ @"err": @"bad op" }, nil); return; }
+    NSDictionary *body = [m.body isKindOfClass:NSDictionary.class] ? m.body : nil;
+    NSString *op = body[@"op"];
+    if ([op isEqual:@"vault-status"]) {
+        NSString *stage = body[@"stage"];
+        if ([@[@"verifier-absent", @"verifier-failed", @"verifier-ok", @"verifier-restored"] containsObject:stage ?: @""]) {
+            CKLog([@"vault-diag: " stringByAppendingString:stage]);
+        }
+        reply(@{}, nil);
+        return;
+    }
+    if (![op isEqual:@"key"]) { reply(@{ @"err": @"bad op" }, nil); return; }
+    BOOL allowCreate = [body[@"allowCreate"] isEqual:@YES];
     LAContext *ctx = [LAContext new];
     NSError *err = nil;
     void (^deliver)(BOOL) = ^(BOOL noauth) {
         NSString *store = nil;
-        NSData *k = [CKAuth vaultKeyStore:&store];
-        if (!k) { reply(@{ @"err": @"无法读取密钥" }, nil); return; }
+        NSData *k = [CKAuth vaultKeyStore:&store allowCreate:allowCreate];
+        if (!k) {
+            reply(@{ @"err": @"无法读取密钥", @"store": store ?: @"" }, nil);
+            return;
+        }
         reply(@{ @"key": [k base64EncodedStringWithOptions:0], @"store": store ?: @"", @"noauth": @(noauth) }, nil);
     };
     if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&err]) {

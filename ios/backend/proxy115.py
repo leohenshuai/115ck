@@ -1191,6 +1191,35 @@ def _diagnostic_file_states():
     return result
 
 
+_VAULT_DIAGNOSTIC_ROW = re.compile(
+    rb"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}) "
+    rb"vault-diag: (keychain-read -?[0-9]{1,10}|missing-no-create|reused|migrated|created|"
+    rb"verifier-absent|verifier-failed|verifier-ok|verifier-restored)"
+)
+
+
+def _vault_diagnostic_events():
+    if not EMBEDDED_MODE:
+        return []
+    path = os.path.join(BASE_DIR, "embedded_boot.log")
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            start = max(0, handle.tell() - 65536)
+            handle.seek(start)
+            lines = handle.read(65536).splitlines()
+            if start:
+                lines = lines[1:]
+    except OSError:
+        return []
+    result = []
+    for line in lines:
+        row = _VAULT_DIAGNOSTIC_ROW.fullmatch(line)
+        if row:
+            result.append({"time": row[1].decode("ascii"), "event": row[2].decode("ascii")})
+    return result[-80:]
+
+
 def build_diagnostic_zip(params):
     """默认只导出统计项，详细记录须由用户在导出时选择。"""
     detailed = isinstance(params, dict) and params.get("detailed") is True
@@ -1214,6 +1243,9 @@ def build_diagnostic_zip(params):
             {key: _scrub_diagnostic_text(client[key], 500) for key in client_fields if key in client},
             ensure_ascii=False, indent=2)
         files["前端状态日志.txt"] = _scrub_diagnostic_text(params.get("frontend_logs"), 120000)
+        vault_events = _vault_diagnostic_events()
+        if vault_events:
+            files["保险库诊断.json"] = json.dumps(vault_events, ensure_ascii=False, indent=2)
         with DIAGNOSTIC_LOCK:
             events = list(DIAGNOSTIC_EVENTS)
         safe_events = [

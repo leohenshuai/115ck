@@ -12,10 +12,10 @@ from unittest.mock import MagicMock, patch
 from test_storage_safety import load_backend
 
 SOURCE = (Path(__file__).resolve().parents[2] / 'Sources/main.m').read_text()
-METHOD = SOURCE.split('+ (NSData *)vaultKeyStore:(NSString **)store {', 1)[1].split('\n- (void)userContentController:', 1)[0]
+METHOD = SOURCE.split('+ (NSData *)vaultKeyStore:(NSString **)store allowCreate:(BOOL)allowCreate {', 1)[1].split('\n- (void)userContentController:', 1)[0]
 
 
-def model(read_status, existing=None, legacy=None, add_status='success', readback=None):
+def model(read_status, existing=None, legacy=None, add_status='success', readback=None, allow_create=False):
     """Specification model, not a substitute for running the native code."""
     if read_status not in ('success', 'not_found'):
         return None, legacy
@@ -27,6 +27,8 @@ def model(read_status, existing=None, legacy=None, add_status='success', readbac
         return None, legacy
     candidate = existing if existing is not None else legacy
     if candidate is None:
+        if not allow_create:
+            return None, legacy
         candidate = b'N' * 32
     if existing is None and add_status not in ('success', 'duplicate'):
         return None, legacy
@@ -56,6 +58,9 @@ class NativeSourceGuards(unittest.TestCase):
     def test_legacy_before_random(self):
         self.assertLess(METHOD.index('NSData *legacy ='), METHOD.index('SecRandomCopyBytes'))
         self.assertIn('st != errSecSuccess && st != errSecItemNotFound', METHOD)
+        self.assertLess(METHOD.index('if (!allowCreate)'), METHOD.index('SecRandomCopyBytes'))
+        self.assertIn('if ((!hasLegacy && !legacyAbsent)', METHOD)
+        self.assertIn('BOOL allowCreate = [body[@"allowCreate"] isEqual:@YES];', SOURCE)
 
     def test_readback_before_removal(self):
         self.assertLess(METHOD.index('NSData *verified = readKey'), METHOD.index('removeItemAtPath:fp'))
@@ -124,11 +129,12 @@ class MigrationDecisionModel(unittest.TestCase):
             ('existing same', 'success', old, old, 'success', old, (old, None)),
             ('existing only', 'success', old, None, 'success', old, (old, None)),
             ('fresh install', 'not_found', None, None, 'success', b'N' * 32, (b'N' * 32, None)),
+            ('existing ciphertext, key absent', 'not_found', None, None, 'success', b'N' * 32, (None, None)),
             ('invalid legacy', 'not_found', None, b'bad', 'success', None, (None, b'bad')),
         ]
         for name, status, existing, legacy, added, back, expected in cases:
             with self.subTest(name=name):
-                self.assertEqual(model(status, existing, legacy, added, back), expected)
+                self.assertEqual(model(status, existing, legacy, added, back, allow_create=name == "fresh install"), expected)
 
 
 if __name__ == '__main__':

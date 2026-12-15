@@ -71,6 +71,28 @@ class PrivacyTests(unittest.TestCase):
                 self.assertIn("synthetic-device", archive.read("客户端信息.json").decode())
                 self.assertIn("synthetic-file.mkv", archive.read("整理失败摘要.json").decode())
 
+    def test_optional_vault_diagnostics_only_include_allowlisted_rows(self):
+        p = self.backend
+        prefix = "2026-12-15 11:46:02 +0000 "
+        (self.root / "embedded_boot.log").write_text("\n".join(prefix + line for line in [
+            "vault-diag: keychain-read -25300", "vault-diag: missing-no-create",
+            "vault-diag: verifier-failed CK=synthetic-secret", "vault: unrelated synthetic-secret",
+            "vault-diag: verifier-ok",
+        ]) + "\n")
+        with patch.object(p, "BASE_DIR", str(self.root)), patch.object(p, "EMBEDDED_MODE", True), \
+                patch.object(p, "_diagnostic_db_counts", return_value={}), \
+                patch.object(p, "_diagnostic_file_states", return_value={}), \
+                patch.object(p, "_record_diagnostic"), patch.object(p, "_failure_rows", return_value=[]):
+            for detailed in (False, True):
+                response = p.build_diagnostic_zip({"detailed": detailed})
+                with zipfile.ZipFile(io.BytesIO(base64.b64decode(response["data_base64"]))) as archive:
+                    self.assertEqual("保险库诊断.json" in archive.namelist(), detailed)
+                    if detailed:
+                        entries = json.loads(archive.read("保险库诊断.json"))
+                        self.assertEqual([e["event"] for e in entries], [
+                            "keychain-read -25300", "missing-no-create", "verifier-ok",
+                        ])
+
     def test_configured_external_requests_require_https(self):
         p = self.backend
         with patch.object(p, "_OPEN_EXTERNAL") as outbound, \
